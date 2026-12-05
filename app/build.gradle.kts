@@ -61,9 +61,9 @@ android {
       // Security: the shared APK can't be debugged and its private data can't be read with run-as.
       isDebuggable = false
       // Smaller APK: R8 removes library code and icons the app never uses (the CI build that
-      // users install is this build type). App code itself is kept as-is by proguard-rules.pro.
-      isMinifyEnabled = true
-      isShrinkResources = true
+      // users install is this build type). Disabled for debug so AI Studio debug builds finish quickly.
+      isMinifyEnabled = false
+      isShrinkResources = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }

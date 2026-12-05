@@ -1,0 +1,8 @@
+{
+  "name": "Cyntria",
+  "description": "Native Kotlin & Jetpack Compose streaming app with Live TV, Movies, Series, Anime, Shorts, and offline downloads.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
