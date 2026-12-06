@@ -1,0 +1,13 @@
+{
+  "name": "cyntria-web",
+  "version": "1.0.0",
+  "description": "Cyntria streaming web app with universal anti-block HLS/MP4 proxy",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "Cyntria — Movies, Live TV & Shorts",
+  "short_name": "Cyntria",
+  "description": "Stream movies, series, anime, live sports, live TV and shorts anywhere.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080B12",
+  "theme_color": "#06B6D4",
+  "icons": [
+    {
+      "src": "/assets/cyntria-logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
