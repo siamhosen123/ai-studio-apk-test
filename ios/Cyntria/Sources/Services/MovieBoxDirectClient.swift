@@ -120,6 +120,32 @@ final class MovieBoxDirectClient {
         }
     }
 
+    private func currentBearerToken() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessionBearerToken
+    }
+
+    private func clearBearerToken() {
+        lock.lock()
+        sessionBearerToken = ""
+        lock.unlock()
+    }
+
+    private func setPreferredHost(_ hostIdx: Int) {
+        lock.lock()
+        preferredHostIndex = hostIdx
+        lock.unlock()
+    }
+
+    private func confirmTokenAndSetPreferredHost(_ hostIdx: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let hasToken = !sessionBearerToken.isEmpty
+        if hasToken { preferredHostIndex = hostIdx }
+        return hasToken
+    }
+
     private func bootstrapSessionToken(lang: String = "en") async {
         for (hostIdx, host) in orderedHosts() {
             guard let url = URL(string: "\(host)/wefeed-h5api-bff/subject/everyone-search") else { continue }
@@ -138,11 +164,7 @@ final class MovieBoxDirectClient {
 
             if let (_, resp) = try? await session.data(for: req), let http = resp as? HTTPURLResponse {
                 captureSessionToken(from: http)
-                lock.lock()
-                let hasToken = !sessionBearerToken.isEmpty
-                if hasToken { preferredHostIndex = hostIdx }
-                lock.unlock()
-                if hasToken { return }
+                if confirmTokenAndSetPreferredHost(hostIdx) { return }
             }
         }
     }
@@ -157,10 +179,7 @@ final class MovieBoxDirectClient {
         sports: Bool = false,
         requireBearer: Bool = false
     ) async throws -> (Data, Int) {
-        lock.lock()
-        let missingBearer = sessionBearerToken.isEmpty
-        lock.unlock()
-        if requireBearer && !sports && missingBearer {
+        if requireBearer && !sports && currentBearerToken().isEmpty {
             await bootstrapSessionToken(lang: lang)
         }
 
@@ -193,9 +212,7 @@ final class MovieBoxDirectClient {
                 req.setValue("103.106.238.10", forHTTPHeaderField: "X-Forwarded-For")
                 req.setValue("103.106.238.10", forHTTPHeaderField: "X-Real-IP")
 
-                lock.lock()
-                let bearer = sessionBearerToken
-                lock.unlock()
+                let bearer = currentBearerToken()
                 if !sports && !bearer.isEmpty {
                     req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
                 } else {
@@ -220,7 +237,7 @@ final class MovieBoxDirectClient {
                             && bodyStr.localizedCaseInsensitiveContains("invalid token")
                         if tokenRejected && !retriedRefresh {
                             retriedRefresh = true
-                            lock.lock(); sessionBearerToken = ""; lock.unlock()
+                            clearBearerToken()
                             await bootstrapSessionToken(lang: lang)
                             continue
                         }
@@ -231,7 +248,7 @@ final class MovieBoxDirectClient {
                     if let parsed = CinePulseJsonParser.jsonObject(from: data),
                        (parsed["code"] as? Int == 0 || parsed["data"] != nil) {
                         if !sports {
-                            lock.lock(); preferredHostIndex = hostIdx; lock.unlock()
+                            setPreferredHost(hostIdx)
                         }
                         return (data, latency)
                     }

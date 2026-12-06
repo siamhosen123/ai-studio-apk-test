@@ -55,23 +55,37 @@ final class Server2Client {
         return json
     }
 
-    private func get(_ path: String) async -> [String: Any]? {
+    private func snapshotConfigAndCache(for path: String) -> (String, [String], [String: Any]?) {
         lock.lock()
+        defer { lock.unlock() }
         let main = baseUrl
         let bks = backups.filter { $0 != main }
         let cached = lastGood[path]
+        return (main, bks, cached)
+    }
+
+    private func storeCachedResponse(_ json: [String: Any], for path: String) {
+        lock.lock()
+        lastGood[path] = json
         lock.unlock()
+    }
+
+    private func get(_ path: String) async -> [String: Any]? {
+        let (main, bks, cached) = snapshotConfigAndCache(for: path)
 
         for b in [main, main] + bks {
             if let j = await fetch(base: b, path: path), j["error"] == nil {
                 let itemsArr = j["items"] as? [[String: Any]]
                 if itemsArr == nil || !(itemsArr?.isEmpty ?? true) {
-                    lock.lock(); lastGood[path] = j; lock.unlock()
+                    storeCachedResponse(j, for: path)
                     return j
                 }
             }
         }
-        return cached ?? (await fetch(base: Self.defaultUrl, path: path))
+        if let cached {
+            return cached
+        }
+        return await fetch(base: Self.defaultUrl, path: path)
     }
 
     private func parseItems(_ j: [String: Any]?) -> [MediaItem] {
