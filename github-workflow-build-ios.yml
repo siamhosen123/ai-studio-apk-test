@@ -1,0 +1,78 @@
+name: Build Cyntria iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "ios/**"
+      - ".github/workflows/build-ios.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build iOS IPA (Unsigned)
+    runs-on: macos-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare iOS app icon and logo assets
+        run: |
+          mkdir -p ios/Cyntria/Resources/Assets.xcassets/AppIcon.appiconset
+          mkdir -p ios/Cyntria/Resources/Assets.xcassets/CyntriaLogo.imageset
+          cp app/src/main/res/drawable/cinedor_logo.png ios/Cyntria/Resources/Assets.xcassets/CyntriaLogo.imageset/cinedor_logo.png
+          sips -s format png -z 1024 1024 app/src/main/res/drawable/cinedor_logo.png --out ios/Cyntria/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+
+      - name: Install XcodeGen and generate Xcode project
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd ios
+          xcodegen generate
+
+      - name: Build & Archive Cyntria iOS app
+        run: |
+          cd ios
+          xcodebuild clean archive \
+            -project Cyntria.xcodeproj \
+            -scheme Cyntria \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/Cyntria.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package Unsigned .ipa
+        run: |
+          mkdir -p ios/build/ipa/Payload
+          cp -R ios/build/Cyntria.xcarchive/Products/Applications/Cyntria.app ios/build/ipa/Payload/
+          cd ios/build/ipa
+          zip -qry ../../Cyntria-iOS-unsigned.ipa Payload
+          cp ../../Cyntria-iOS-unsigned.ipa ../../../Cyntria-iOS-v1.${{ github.run_number }}.ipa
+          cp ../../Cyntria-iOS-unsigned.ipa ../../../Cyntria-iOS-Latest.ipa
+
+      - name: Upload iOS IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cyntria-iOS-IPA
+          path: Cyntria-iOS-Latest.ipa
+          retention-days: 30
+
+      - name: Publish iOS IPA (GitHub Release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ios-build-${{ github.run_number }}
+          name: Cyntria iOS 1.0.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          make_latest: "false"
+          body: |
+            Unsigned iOS build (`Cyntria-iOS-Latest.ipa`) generated via Xcode on macOS.
+            Install using AltStore, SideStore, Sideloadly, or TrollStore.
+          files: |
+            Cyntria-iOS-Latest.ipa
+            Cyntria-iOS-v1.${{ github.run_number }}.ipa
