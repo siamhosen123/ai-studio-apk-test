@@ -2,6 +2,8 @@ import { CYNTRIA_PALETTES, applyPalette } from "./themes.js";
 import {
   CyntriaApi,
   LibraryStore,
+  WORLD_COUNTRIES,
+  posterUrl,
   proxiedUrl,
   getProxyBase,
   setProxyBase
@@ -9,8 +11,7 @@ import {
 import { TV_GROUPS, loadTvChannels, attachTvLogos } from "./tv.js";
 import { attachStreamToVideo, destroyPlayer, loadSubtitlesIntoOverlay } from "./player.js";
 
-const HOME_TABS = ["All", "Movies", "Series", "Anime", "Dramas", "Hindi Dubbed", "Bangla Dubbed", "Upcoming", "Live Sports"];
-const OTT_PLATFORMS = ["Netflix", "Hoichoi", "PrimeVideo", "Zee5", "Disney", "AppleTV", "Viu", "Hulu", "chorki", "Showmax"];
+const OTT_PLATFORMS = ["Netflix", "PrimeVideo", "Disney", "AppleTV", "Hoichoi", "Zee5", "Viu", "Hulu", "chorki", "Showmax"];
 const LANGUAGES = [
   { code: "en", label: "English" },
   { code: "bn", label: "Bangla" },
@@ -21,6 +22,19 @@ const LANGUAGES = [
   { code: "ur", label: "Urdu" }
 ];
 
+const SVG = {
+  play: `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>`,
+  playBig: `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>`,
+  pause: `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`,
+  plus: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>`,
+  check: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>`,
+  left: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m15 18-6-6 6-6"/></svg>`,
+  right: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 18 6-6-6-6"/></svg>`,
+  volOn: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`,
+  volOff: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/></svg>`,
+  dl: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`
+};
+
 const esc = (v = "") =>
   String(v)
     .replace(/&/g, "&amp;")
@@ -29,10 +43,9 @@ const esc = (v = "") =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
-const safeUrl = (u = "") => {
+const safeHttp = (u = "") => {
   const s = String(u || "").trim();
-  if (s.startsWith("https://") || s.startsWith("http://") || s.startsWith("/assets/")) return esc(s);
-  return "";
+  return s.startsWith("https://") || s.startsWith("http://") || s.startsWith("/assets/") || s.startsWith("/api/") ? esc(s) : "";
 };
 
 const readLs = (k, def) => {
@@ -41,9 +54,8 @@ const readLs = (k, def) => {
 };
 
 const state = {
-  tab: "home",
+  nav: "home", // home | movies | series | anime | world | tv | shorts | profile
   themeIdx: Number(readLs("cyntria_theme_idx", "0")) || 0,
-  source: readLs("cyntria_source", "all"),
   lang: readLs("cyntria_lang", "en"),
   safeMode: readLs("cyntria_safe_mode", "true") !== "false",
   vaultUnlocked: false,
@@ -52,22 +64,19 @@ const state = {
   installPrompt: null,
 
   // Home
-  homeCategory: "All",
   heroIdx: 0,
   heroTimer: null,
   homeFeed: null,
   homeLoading: true,
-  categoryItems: [],
-  categoryPage: 1,
-  categoryLoading: false,
 
-  // Explore
+  // World Cinema / Movies / Series / Anime / Search
   searchQuery: "",
   suggestions: [],
   exploreMeta: { hotSearches: [], genres: [], years: [] },
   browseCategory: "movies",
   browseGenre: "All",
   browseYear: "All",
+  browseCountry: "All",
   browsePlatform: null,
   exploreItems: [],
   explorePage: 1,
@@ -91,10 +100,23 @@ const state = {
   pingResult: null,
 
   // Player / Detail modal
-  modal: null // { kind: "media"|"tv"|"sports", item, detail, season, episode, streams, captions, streamIdx, captionIdx, failedUrls, loadingStreams, errorMsg, minimized, isPlaying }
+  modal: null
 };
 
 const $ = (id) => document.getElementById(id);
+
+// Fallback image handler: if proxied image fails, try direct once; if both fail, show clean typography poster card
+window.__cyntriaImgErr = (imgEl) => {
+  const direct = imgEl.dataset.direct;
+  if (direct && !imgEl.dataset.triedDirect) {
+    imgEl.dataset.triedDirect = "1";
+    imgEl.src = direct;
+    return;
+  }
+  imgEl.style.display = "none";
+  const fb = imgEl.parentElement?.querySelector(".poster-fallback");
+  if (fb) fb.classList.remove("hidden");
+};
 
 let toastTimer = null;
 function showToast(msg) {
@@ -103,7 +125,7 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
 }
 
 function registerServiceWorker() {
@@ -113,7 +135,7 @@ function registerServiceWorker() {
   window.addEventListener("beforeinstallprompt", (e) => {
     e.preventDefault();
     state.installPrompt = e;
-    if (state.tab === "profile") render();
+    if (state.nav === "profile") render();
   });
 }
 
@@ -124,58 +146,113 @@ function setTheme(idx) {
   showToast(`Theme: ${p.name}`);
 }
 
-function syncHeaderControls() {
-  const sel = $("header-server-select");
-  if (sel) sel.value = state.source;
-  document.querySelectorAll("[data-tab]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === state.tab);
+function syncNavUI() {
+  document.querySelectorAll("[data-nav]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.nav === state.nav);
   });
 }
 
-function switchTab(tab) {
-  if (!["home", "search", "tv", "shorts", "profile"].includes(tab)) tab = "home";
-  state.tab = tab;
-  window.location.hash = tab;
-  syncHeaderControls();
-  if (tab === "tv" && !state.tvChannels.length) loadTv(false);
-  if (tab === "shorts" && !state.reels.length) loadReels(1);
-  if (tab === "search" && !state.exploreItems.length && !state.searchQuery) loadExploreCatalog(1);
-  render();
+function navigate(target) {
+  if (!["home", "movies", "series", "anime", "world", "tv", "shorts", "profile"].includes(target)) target = "home";
+  state.nav = target;
+  window.location.hash = target;
+  syncNavUI();
+
+  if (target === "movies") {
+    state.searchQuery = "";
+    state.browseCategory = "movies";
+    state.browseCountry = "All";
+    state.browsePlatform = null;
+    loadExploreCatalog(1);
+  } else if (target === "series") {
+    state.searchQuery = "";
+    state.browseCategory = "tv";
+    state.browseCountry = "All";
+    state.browsePlatform = null;
+    loadExploreCatalog(1);
+  } else if (target === "anime") {
+    state.searchQuery = "";
+    state.browseCategory = "anime";
+    state.browseCountry = "Japan";
+    state.browsePlatform = null;
+    loadExploreCatalog(1);
+  } else if (target === "world") {
+    if (!state.exploreItems.length && !state.searchQuery) loadExploreCatalog(1);
+    else render();
+  } else if (target === "tv") {
+    if (!state.tvChannels.length) loadTv(false);
+    else render();
+  } else if (target === "shorts") {
+    if (!state.reels.length) loadReels(1);
+    else render();
+  } else {
+    render();
+  }
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
+const itemRegistry = new Map();
+function registerItems(list = []) {
+  for (const it of list) {
+    if (it?.id) itemRegistry.set(it.id, it);
+  }
+}
+
+function posterImgHtml(rawUrl, altText) {
+  const proxied = posterUrl(rawUrl);
+  const direct = safeHttp(rawUrl);
+  if (!proxied && !direct) {
+    return `<div class="poster-fallback">${esc(altText)}</div>`;
+  }
+  return `
+    <img src="${esc(proxied || direct)}" data-direct="${direct}" alt="${esc(altText)}" loading="lazy" onerror="window.__cyntriaImgErr(this)" />
+    <div class="poster-fallback hidden">${esc(altText)}</div>
+  `;
+}
+
 function renderPosterCard(item, { rank = null, progress = null } = {}) {
-  const img = safeUrl(item.posterUrl || item.backdropUrl);
-  const badge = item.qualityBadge || (item.source === "movielinkbd" ? "S2" : "");
   const pct = progress && progress.durationSeconds > 10
     ? Math.min(100, Math.max(4, Math.round((progress.positionSeconds / progress.durationSeconds) * 100)))
     : 0;
 
   return `
-    <div class="poster-card" data-open-media="${esc(item.id)}" data-source="${esc(item.source)}">
+    <div class="poster-card" data-open-media="${esc(item.id)}">
       <div class="poster-thumb">
-        ${img
-          ? `<img src="${img}" alt="${esc(item.title)}" loading="lazy" referrerpolicy="no-referrer" />`
-          : `<div class="poster-fallback">${esc(item.title)}</div>`}
+        ${posterImgHtml(item.posterUrl || item.backdropUrl, item.title)}
+        <div class="poster-hover-overlay">
+          <div class="play-circle">${SVG.playBig}</div>
+        </div>
         <div class="poster-top-badges">
           ${item.rating ? `<span class="pill-dark">★ ${esc(item.rating)}</span>` : `<span></span>`}
-          ${badge ? `<span class="pill-accent">${esc(badge)}</span>` : ""}
+          ${item.qualityBadge ? `<span class="pill-accent">${esc(item.qualityBadge)}</span>` : ""}
         </div>
         ${rank ? `<div class="rank-num">${rank}</div>` : ""}
         ${pct ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>` : ""}
       </div>
       <div class="poster-title">${esc(item.title)}</div>
-      <div class="poster-sub">${esc([item.year, item.mediaType].filter(Boolean).join(" • "))}</div>
+      <div class="poster-sub">${esc([item.year, item.country || item.mediaType].filter(Boolean).join(" • "))}</div>
     </div>
   `;
 }
 
-// Keep a lookup map of items currently rendered so click handlers resolve cleanly without serializing JSON into DOM attributes
-const itemRegistry = new Map();
-function registerItems(list = []) {
-  for (const it of list) {
-    if (it?.id) itemRegistry.set(`${it.source || "moviebox"}::${it.id}`, it);
-  }
+function renderCarouselSection(id, title, items, { ranked = false, moreNav = null } = {}) {
+  if (!items?.length) return "";
+  registerItems(items);
+  return `
+    <section class="section-block">
+      <div class="section-header">
+        <h2 class="section-title">${esc(title)}</h2>
+        ${moreNav ? `<button class="section-more" data-nav="${esc(moreNav)}">Explore All ${SVG.right}</button>` : ""}
+      </div>
+      <div class="carousel-shell">
+        <button class="row-arrow prev" data-scroll-row="${esc(id)}" data-dir="-1" aria-label="Scroll left">${SVG.left}</button>
+        <div class="poster-row" id="row-${esc(id)}">
+          ${items.map((it, idx) => renderPosterCard(it, { rank: ranked ? idx + 1 : null })).join("")}
+        </div>
+        <button class="row-arrow next" data-scroll-row="${esc(id)}" data-dir="1" aria-label="Scroll right">${SVG.right}</button>
+      </div>
+    </section>
+  `;
 }
 
 function renderAnnouncement() {
@@ -190,7 +267,7 @@ function renderAnnouncement() {
         <div style="font-weight:800; font-size:13.5px; color:var(--accent);">${esc(title)}</div>
         <div style="font-size:13px; color:var(--text-secondary); margin-top:2px;">${esc(msg)}</div>
       </div>
-      <button class="icon-btn" id="dismiss-announcement" aria-label="Dismiss announcement">✕</button>
+      <button class="icon-btn" id="dismiss-announcement" aria-label="Dismiss">✕</button>
     </div>
   `;
 }
@@ -199,111 +276,67 @@ function renderHome() {
   if (state.remoteConfig?.maintenanceOn) {
     return `
       <div class="empty-state glass" style="margin-top: 32px;">
-        <div style="font-size: 40px;">🛠️</div>
-        <h2 class="section-title" style="margin-top: 10px;">Maintenance Mode</h2>
+        <h2 class="section-title">Maintenance Mode</h2>
         <p>${esc(state.remoteConfig.maintenanceMsg || "Cyntria servers are upgrading. Please check back shortly.")}</p>
       </div>
     `;
   }
 
-  const tabsHtml = `
+  const quickRegions = `
     <div class="chip-row">
-      ${HOME_TABS.map((t) => `<button class="chip ${state.homeCategory === t ? "active" : ""}" data-home-cat="${esc(t)}">${esc(t)}</button>`).join("")}
+      ${WORLD_COUNTRIES.slice(0, 10).map((c) => `
+        <button class="chip ${c.id === "All" ? "active" : ""}" data-quick-country="${esc(c.id)}">${esc(c.label)}</button>
+      `).join("")}
     </div>
   `;
 
   if (state.homeLoading && !state.homeFeed) {
     return `
-      ${tabsHtml}
-      <div class="skeleton" style="height: 360px; margin: 10px 0 24px;"></div>
-      <div class="poster-row">${Array.from({ length: 8 }, () => `<div class="skeleton" style="width:138px; height:207px; flex:0 0 auto;"></div>`).join("")}</div>
+      ${quickRegions}
+      <div class="skeleton" style="height: 410px; margin: 12px 0 26px; border-radius: 24px;"></div>
+      <div class="poster-row">${Array.from({ length: 8 }, () => `<div class="skeleton" style="width:162px; height:243px; flex:0 0 auto;"></div>`).join("")}</div>
     `;
   }
 
   const feed = state.homeFeed || { banners: [], sections: [], sportsMatches: [], trendingItems: [], rankingItems: [] };
   registerItems([...feed.banners, ...feed.trendingItems, ...feed.rankingItems]);
   feed.sections.forEach((s) => registerItems(s.items));
-  registerItems(state.categoryItems);
 
-  if (state.homeCategory === "Live Sports") {
-    const matches = feed.sportsMatches || [];
-    return `
-      ${renderAnnouncement()}
-      ${tabsHtml}
-      <div class="section-block">
-        <div class="section-header"><h2 class="section-title">Live Sports</h2></div>
-        ${matches.length
-          ? `<div class="poster-row" style="flex-wrap:wrap; overflow:visible;">
-              ${matches.map((m, idx) => `
-                <div class="sports-card glass" data-open-sports="${idx}">
-                  <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--text-secondary);">
-                    <span>${esc(m.league)}</span>
-                    <span class="badge-accent" style="${m.isLive ? "background:#ef4444;" : ""}">${esc(m.statusText)}</span>
-                  </div>
-                  <div class="sports-teams">
-                    <span>${esc(m.homeTeam)}</span>
-                    <span style="color:var(--accent);">${esc(m.scoreText)}</span>
-                    <span>${esc(m.awayTeam)}</span>
-                  </div>
-                </div>
-              `).join("")}
-            </div>`
-          : `<div class="empty-state">No live sports streams available right now. Check Live TV for sports channels.</div>`}
-      </div>
-    `;
-  }
-
-  if (state.homeCategory !== "All") {
-    return `
-      ${renderAnnouncement()}
-      ${tabsHtml}
-      <div class="section-block">
-        <div class="section-header"><h2 class="section-title">${esc(state.homeCategory)}</h2></div>
-        ${state.categoryLoading && !state.categoryItems.length
-          ? `<div class="poster-grid">${Array.from({ length: 12 }, () => `<div class="skeleton" style="aspect-ratio:2/3;"></div>`).join("")}</div>`
-          : state.categoryItems.length
-            ? `<div class="poster-grid">${state.categoryItems.map((it) => renderPosterCard(it)).join("")}</div>
-               <div style="text-align:center; margin-top:22px;">
-                 <button class="btn-glass" id="home-load-more" style="color:var(--text-primary); border-color:var(--border);">${state.categoryLoading ? "Loading..." : "Load More"}</button>
-               </div>`
-            : `<div class="empty-state">No titles found in ${esc(state.homeCategory)}.</div>`}
-      </div>
-    `;
-  }
-
-  // Hero Carousel
   const banners = feed.banners || [];
   const activeHero = banners[state.heroIdx % Math.max(1, banners.length)];
   const heroHtml = activeHero
     ? (() => {
-        const bg = safeUrl(activeHero.backdropUrl || activeHero.posterUrl);
+        const bgProxied = posterUrl(activeHero.backdropUrl || activeHero.posterUrl);
+        const bgDirect = safeHttp(activeHero.backdropUrl || activeHero.posterUrl);
         const saved = LibraryStore.isInWatchlist(activeHero);
         return `
           <section class="hero-wrap">
-            ${bg ? `<img class="hero-bg" src="${bg}" alt="${esc(activeHero.title)}" referrerpolicy="no-referrer" />` : ""}
+            ${(bgProxied || bgDirect) ? `<img class="hero-bg" src="${esc(bgProxied || bgDirect)}" data-direct="${bgDirect}" alt="${esc(activeHero.title)}" onerror="if(this.dataset.direct && !this.dataset.t){this.dataset.t='1';this.src=this.dataset.direct;}" />` : ""}
             <div class="hero-scrim"></div>
+            <button class="hero-arrow prev" id="hero-prev" aria-label="Previous">${SVG.left}</button>
+            <button class="hero-arrow next" id="hero-next" aria-label="Next">${SVG.right}</button>
             <div class="hero-content">
               <div class="hero-badges">
                 <span class="badge-accent">${esc(activeHero.mediaType || "FEATURED")}</span>
                 ${activeHero.rating ? `<span class="pill-dark">★ ${esc(activeHero.rating)}</span>` : ""}
                 ${activeHero.year ? `<span class="pill-dark">${esc(activeHero.year)}</span>` : ""}
+                ${activeHero.country ? `<span class="pill-dark">${esc(activeHero.country)}</span>` : ""}
               </div>
               <h1 class="hero-title">${esc(activeHero.title)}</h1>
               ${activeHero.description ? `<p class="hero-desc">${esc(activeHero.description)}</p>` : ""}
               <div class="hero-actions">
-                <button class="btn-primary" data-open-media="${esc(activeHero.id)}" data-source="${esc(activeHero.source)}">▶ Watch Now</button>
-                <button class="btn-glass" id="hero-watchlist-btn">${saved ? "✓ In My List" : "+ My List"}</button>
+                <button class="btn-primary" data-open-media="${esc(activeHero.id)}">${SVG.play} Watch Now</button>
+                <button class="btn-glass" id="hero-watchlist-btn">${saved ? `${SVG.check} In My List` : `${SVG.plus} My List`}</button>
               </div>
             </div>
             <div class="hero-dots">
-              ${banners.slice(0, 6).map((_, i) => `<button class="hero-dot ${i === (state.heroIdx % banners.length) ? "active" : ""}" data-hero-dot="${i}" aria-label="Slide ${i + 1}"></button>`).join("")}
+              ${banners.slice(0, 7).map((_, i) => `<button class="hero-dot ${i === (state.heroIdx % banners.length) ? "active" : ""}" data-hero-dot="${i}" aria-label="Slide ${i + 1}"></button>`).join("")}
             </div>
           </section>
         `;
       })()
     : "";
 
-  // Continue Watching
   const history = LibraryStore.getHistory();
   history.forEach((h) => registerItems([h.item]));
   const historyHtml = history.length
@@ -315,7 +348,6 @@ function renderHome() {
     `
     : "";
 
-  // Sports Row
   const sportsHtml = feed.sportsMatches?.length
     ? `
       <section class="section-block">
@@ -339,67 +371,68 @@ function renderHome() {
     `
     : "";
 
-  // Top 10 Trending
   const top10 = (feed.rankingItems?.length ? feed.rankingItems : feed.trendingItems || []).slice(0, 10);
-  const top10Html = top10.length
-    ? `
-      <section class="section-block">
-        <div class="section-header"><h2 class="section-title">Top 10 Trending</h2></div>
-        <div class="poster-row">${top10.map((it, i) => renderPosterCard(it, { rank: i + 1 })).join("")}</div>
-      </section>
-    `
-    : "";
-
+  const top10Html = renderCarouselSection("top10", "Top 10 Trending Worldwide", top10, { ranked: true, moreNav: "world" });
+  const upcomingHtml = renderCarouselSection("upcoming", "Coming Soon", (feed.upcomingItems || []).slice(0, 16));
   const sectionsHtml = (feed.sections || [])
-    .map((sec) => `
-      <section class="section-block">
-        <div class="section-header"><h2 class="section-title">${esc(sec.title)}</h2></div>
-        <div class="poster-row">${sec.items.map((it) => renderPosterCard(it)).join("")}</div>
-      </section>
-    `)
+    .map((sec, idx) => renderCarouselSection(`sec_${idx}`, sec.title, sec.items))
     .join("");
 
-  return `${renderAnnouncement()}${tabsHtml}${heroHtml}${historyHtml}${sportsHtml}${top10Html}${sectionsHtml}`;
+  return `${renderAnnouncement()}${quickRegions}${heroHtml}${historyHtml}${top10Html}${sportsHtml}${sectionsHtml}${upcomingHtml}`;
 }
 
-function renderSearch() {
+function renderWorldOrCategory() {
   registerItems(state.exploreItems);
   const recent = LibraryStore.getSearchHistory();
   const hot = state.exploreMeta.hotSearches || [];
   const genres = ["All", ...(state.exploreMeta.genres || [])];
   const years = ["All", ...(state.exploreMeta.years || [])];
 
+  const heading = state.searchQuery
+    ? `Search: "${state.searchQuery}"`
+    : state.browsePlatform
+      ? `${state.browsePlatform} Originals`
+      : state.nav === "movies"
+        ? "Movies Worldwide"
+        : state.nav === "series"
+          ? "TV Series & Dramas"
+          : state.nav === "anime"
+            ? "Anime Collection"
+            : state.browseCountry !== "All"
+              ? `${WORLD_COUNTRIES.find((c) => c.id === state.browseCountry)?.label || state.browseCountry} Cinema`
+              : "World Cinema Explorer";
+
   return `
-    <section class="section-block" style="padding-top: 12px;">
-      <form id="search-form" class="search-bar">
-        <div class="search-input-wrap glass">
-          <span>🔍</span>
-          <input id="search-input" type="search" value="${esc(state.searchQuery)}" placeholder="Search movies, series, anime, actors..." autocomplete="off" />
-          ${state.searchQuery ? `<button type="button" id="search-clear-btn" class="icon-btn" style="width:28px;height:28px;">✕</button>` : ""}
+    <section class="section-block" style="padding-top: 14px;">
+      <div class="section-header" style="margin-bottom: 10px;">
+        <h1 class="section-title" style="font-size: 24px;">${esc(heading)}</h1>
+        ${state.searchQuery || state.browsePlatform || state.browseCountry !== "All"
+          ? `<button id="reset-filters-btn" class="chip">Reset Filters</button>`
+          : ""}
+      </div>
+
+      ${recent.length && !state.searchQuery
+        ? `<div class="control-row" style="margin-bottom: 10px;">
+             <span style="font-size:11px; color:var(--text-muted); font-weight:700;">RECENT:</span>
+             ${recent.slice(0, 6).map((r) => `<button class="chip" data-pick-query="${esc(r)}">${esc(r)}</button>`).join("")}
+           </div>`
+        : ""}
+
+      ${hot.length && !state.searchQuery
+        ? `<div class="chip-row" style="padding-top: 2px;">
+             ${hot.slice(0, 12).map((h) => `<button class="chip" data-pick-query="${esc(h)}">${esc(h)}</button>`).join("")}
+           </div>`
+        : ""}
+
+      <div style="margin-top:8px;">
+        <div style="font-size:11px; color:var(--text-muted); font-weight:800; letter-spacing:0.05em; margin-bottom:4px;">WORLD REGIONS</div>
+        <div class="chip-row" style="padding-top:2px;">
+          ${WORLD_COUNTRIES.map((c) => `<button class="chip ${!state.browsePlatform && state.browseCountry === c.id ? "active" : ""}" data-country="${esc(c.id)}">${esc(c.label)}</button>`).join("")}
         </div>
-        <button type="submit" class="btn-primary" style="border-radius:14px; padding: 10px 18px;">Search</button>
-      </form>
+      </div>
 
-      ${state.suggestions.length
-        ? `<div class="suggest-list">${state.suggestions.map((s) => `<button class="suggest-item" data-pick-query="${esc(s)}">🔎 ${esc(s)}</button>`).join("")}</div>`
-        : ""}
-
-      ${recent.length
-        ? `<div style="margin-top:14px;">
-             <div style="font-size:12px; color:var(--text-muted); font-weight:700; margin-bottom:6px;">RECENT SEARCHES</div>
-             <div class="control-row">${recent.map((r) => `<button class="chip" data-pick-query="${esc(r)}">${esc(r)}</button>`).join("")}</div>
-           </div>`
-        : ""}
-
-      ${hot.length
-        ? `<div style="margin-top:14px;">
-             <div style="font-size:12px; color:var(--text-muted); font-weight:700; margin-bottom:6px;">TRENDING SEARCHES</div>
-             <div class="control-row">${hot.slice(0, 14).map((h) => `<button class="chip" data-pick-query="${esc(h)}">🔥 ${esc(h)}</button>`).join("")}</div>
-           </div>`
-        : ""}
-
-      <div style="margin-top:18px;">
-        <div style="font-size:12px; color:var(--text-muted); font-weight:700; margin-bottom:6px;">STREAMING PLATFORMS</div>
+      <div style="margin-top:4px;">
+        <div style="font-size:11px; color:var(--text-muted); font-weight:800; letter-spacing:0.05em; margin-bottom:4px;">OTT PLATFORMS</div>
         <div class="chip-row" style="padding-top:2px;">
           <button class="chip ${!state.browsePlatform ? "active" : ""}" data-platform="">All</button>
           ${OTT_PLATFORMS.map((p) => `<button class="chip ${state.browsePlatform === p ? "active" : ""}" data-platform="${esc(p)}">${esc(p)}</button>`).join("")}
@@ -422,17 +455,14 @@ function renderSearch() {
     </section>
 
     <section class="section-block">
-      <div class="section-header">
-        <h2 class="section-title">${state.searchQuery ? `Results for "${esc(state.searchQuery)}"` : state.browsePlatform ? `${esc(state.browsePlatform)} Catalog` : "Browse Catalog"}</h2>
-      </div>
       ${state.exploreLoading && !state.exploreItems.length
-        ? `<div class="poster-grid">${Array.from({ length: 12 }, () => `<div class="skeleton" style="aspect-ratio:2/3;"></div>`).join("")}</div>`
+        ? `<div class="poster-grid">${Array.from({ length: 14 }, () => `<div class="skeleton" style="aspect-ratio:2/3;"></div>`).join("")}</div>`
         : state.exploreItems.length
           ? `<div class="poster-grid">${state.exploreItems.map((it) => renderPosterCard(it)).join("")}</div>
-             <div style="text-align:center; margin-top:22px;">
-               <button class="btn-glass" id="explore-load-more" style="color:var(--text-primary); border-color:var(--border);">${state.exploreLoading ? "Loading..." : "Load More"}</button>
+             <div style="text-align:center; margin-top:24px;">
+               <button class="btn-primary" id="explore-load-more">${state.exploreLoading ? "Loading..." : "Load More Titles"}</button>
              </div>`
-          : `<div class="empty-state">No titles matched your filters. Try another keyword or switch servers.</div>`}
+          : `<div class="empty-state">No titles matched these filters. Try resetting filters or searching by title.</div>`}
     </section>
   `;
 }
@@ -446,13 +476,13 @@ function renderTv() {
   });
 
   return `
-    <section class="section-block" style="padding-top: 12px;">
+    <section class="section-block" style="padding-top: 14px;">
       <div class="search-bar">
         <div class="search-input-wrap glass">
-          <span>📺</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
           <input id="tv-search-input" type="search" value="${esc(state.tvQuery)}" placeholder="Search Live TV channels (Somoy, Jamuna, T Sports, Zee...)" />
         </div>
-        <button id="tv-refresh-btn" class="select-pill">↻ Refresh</button>
+        <button id="tv-refresh-btn" class="select-pill">Refresh</button>
       </div>
 
       <div class="chip-row">
@@ -464,7 +494,7 @@ function renderTv() {
         : filtered.length
           ? `<div class="tv-grid">
               ${filtered.map((ch) => {
-                const logo = safeUrl(ch.logo);
+                const logo = safeHttp(ch.logo);
                 return `
                   <div class="tv-card glass" data-open-tv="${esc(ch.id)}">
                     <div class="tv-logo-box">
@@ -475,7 +505,7 @@ function renderTv() {
                     </div>
                     <div>
                       <div style="font-weight:800; font-size:13.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(ch.name)}</div>
-                      <div style="font-size:11px; color:var(--text-secondary); margin-top:2px;">${esc(ch.group)} • ${ch.sources.length} stream${ch.sources.length > 1 ? "s" : ""}</div>
+                      <div style="font-size:11px; color:var(--text-secondary); margin-top:2px;">${esc(ch.group)} • ${ch.sources.length} feed${ch.sources.length > 1 ? "s" : ""}</div>
                     </div>
                   </div>
                 `;
@@ -505,16 +535,16 @@ function renderShorts() {
       <div class="reels-viewport" id="reels-viewport">
         ${state.reels.map((r, i) => `
           <div class="reel-slide" data-reel-idx="${i}">
-            <video playsinline loop ${state.reelsMuted ? "muted" : ""} preload="metadata" poster="${safeUrl(r.posterUrl)}" data-reel-src="${safeUrl(proxiedUrl(r.videoUrl, { Referer: "https://movie-box.co/" }))}" data-direct-src="${safeUrl(r.videoUrl)}"></video>
+            <video playsinline loop ${state.reelsMuted ? "muted" : ""} preload="metadata" poster="${esc(posterUrl(r.posterUrl))}" data-reel-src="${esc(proxiedUrl(r.videoUrl, { Referer: "https://movie-box.co/" }))}" data-direct-src="${safeHttp(r.videoUrl)}"></video>
             <div class="reel-overlay">
               <div style="max-width:72%;">
                 <span class="badge-accent">${esc(r.category)}</span>
                 <h2 style="margin:8px 0 4px; font-family:var(--font-display); font-size:22px; color:#fff;">${esc(r.title)}</h2>
                 <p style="margin:0 0 12px; font-size:13px; color:rgba(255,255,255,0.82); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">${esc(r.description)}</p>
-                <button class="btn-primary" data-open-reel="${i}">▶ Watch Full Title</button>
+                <button class="btn-primary" data-open-reel="${i}">${SVG.play} Watch Full Title</button>
               </div>
               <div style="display:flex; flex-direction:column; gap:10px;">
-                <button class="icon-btn" data-reel-mute style="background:rgba(0,0,0,0.6); color:#fff;">${state.reelsMuted ? "🔇" : "🔊"}</button>
+                <button class="icon-btn" data-reel-mute style="background:rgba(0,0,0,0.6); color:#fff;">${state.reelsMuted ? SVG.volOff : SVG.volOn}</button>
               </div>
             </div>
           </div>
@@ -538,7 +568,7 @@ function renderProfile() {
   if (state.profileSegment === "watchlist") {
     listHtml = watchlist.length
       ? `<div class="poster-grid">${watchlist.map((it) => renderPosterCard(it)).join("")}</div>`
-      : `<div class="empty-state">Your Watchlist is empty. Tap "+ My List" on any movie or series.</div>`;
+      : `<div class="empty-state">Your Watchlist is empty. Click "+ My List" on any title.</div>`;
   } else if (state.profileSegment === "history") {
     listHtml = history.length
       ? `<div style="display:flex; justify-content:flex-end; margin-bottom:10px;"><button id="clear-history-btn" class="chip">Clear History</button></div>
@@ -558,13 +588,13 @@ function renderProfile() {
           <button class="chip ${state.profileSegment === "history" ? "active" : ""}" data-prof-seg="history">History (${history.length})</button>
           <button class="chip ${state.profileSegment === "reminders" ? "active" : ""}" data-prof-seg="reminders">Reminders (${reminders.length})</button>
         </div>
-        ${state.installPrompt ? `<button id="pwa-install-btn" class="btn-primary" style="padding:8px 16px; font-size:13px;">📲 Install App</button>` : ""}
+        ${state.installPrompt ? `<button id="pwa-install-btn" class="btn-primary" style="padding:8px 16px; font-size:13px;">Install App</button>` : ""}
       </div>
       ${listHtml}
     </section>
 
     <section class="section-block card-box glass">
-      <h2 class="section-title" style="margin-bottom:12px;">Appearance &amp; Theme</h2>
+      <h2 class="section-title" style="margin-bottom:12px;">Theme &amp; Appearance</h2>
       <div class="theme-grid">
         ${CYNTRIA_PALETTES.map((p, i) => `
           <button class="theme-swatch ${state.themeIdx === i ? "active" : ""}" style="${state.themeIdx === i ? "border-color:var(--accent);" : ""}" data-pick-theme="${i}">
@@ -576,24 +606,12 @@ function renderProfile() {
     </section>
 
     <section class="section-block card-box glass">
-      <h2 class="section-title" style="margin-bottom:8px;">Streaming &amp; Privacy Settings</h2>
-
-      <div class="setting-row">
-        <div>
-          <div style="font-weight:700; font-size:14px;">Default Server</div>
-          <div style="font-size:12px; color:var(--text-secondary);">Choose Server 1, Server 2, or both</div>
-        </div>
-        <select id="profile-server-select" class="select-pill">
-          <option value="all" ${state.source === "all" ? "selected" : ""}>All Servers</option>
-          <option value="moviebox" ${state.source === "moviebox" ? "selected" : ""}>Server 1</option>
-          <option value="movielinkbd" ${state.source === "movielinkbd" ? "selected" : ""}>Server 2</option>
-        </select>
-      </div>
+      <h2 class="section-title" style="margin-bottom:8px;">Preferences &amp; MovieBox Engine</h2>
 
       <div class="setting-row">
         <div>
           <div style="font-weight:700; font-size:14px;">Catalog Language</div>
-          <div style="font-size:12px; color:var(--text-secondary);">Affects titles and trending results</div>
+          <div style="font-size:12px; color:var(--text-secondary);">Preferred language for MovieBox titles</div>
         </div>
         <select id="profile-lang-select" class="select-pill">
           ${LANGUAGES.map((l) => `<option value="${l.code}" ${state.lang === l.code ? "selected" : ""}>${esc(l.label)}</option>`).join("")}
@@ -603,7 +621,7 @@ function renderProfile() {
       <div class="setting-row">
         <div>
           <div style="font-weight:700; font-size:14px;">Family Safe Mode</div>
-          <div style="font-size:12px; color:var(--text-secondary);">Filters mature content across home and search</div>
+          <div style="font-size:12px; color:var(--text-secondary);">Hide mature titles from home &amp; search</div>
         </div>
         <button id="toggle-safe-mode" class="chip ${state.safeMode ? "active" : ""}">${state.safeMode ? "ON" : "OFF"}</button>
       </div>
@@ -611,7 +629,7 @@ function renderProfile() {
       <div class="setting-row">
         <div>
           <div style="font-weight:700; font-size:14px;">18+ PIN Vault</div>
-          <div style="font-size:12px; color:var(--text-secondary);">${hasPin ? (state.vaultUnlocked ? "Vault unlocked for this session" : "PIN protected") : "Set a PIN to browse mature titles"}</div>
+          <div style="font-size:12px; color:var(--text-secondary);">${hasPin ? (state.vaultUnlocked ? "Unlocked for this session" : "PIN protected") : "Set a PIN to unlock mature search"}</div>
         </div>
         <button id="open-vault-btn" class="select-pill">${hasPin ? (state.vaultUnlocked ? "Lock Vault" : "Unlock 18+") : "Create PIN"}</button>
       </div>
@@ -619,16 +637,16 @@ function renderProfile() {
       <div class="setting-row" style="flex-direction:column; align-items:stretch;">
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <div>
-            <div style="font-weight:700; font-size:14px;">Anti-Block Stream Proxy URL</div>
-            <div style="font-size:12px; color:var(--text-secondary);">Leave blank when hosted on Cloudflare Pages, Vercel, or Node (uses built-in /api/proxy)</div>
+            <div style="font-weight:700; font-size:14px;">MovieBox Edge Connection</div>
+            <div style="font-size:12px; color:var(--text-secondary);">Auto-uses built-in anti-block proxy; set custom proxy only for static hosts</div>
           </div>
-          <button id="ping-server-btn" class="select-pill">Test Connection</button>
+          <button id="ping-server-btn" class="select-pill">Ping MovieBox</button>
         </div>
         <div style="display:flex; gap:8px; margin-top:6px;">
-          <input id="custom-proxy-input" class="input-field" value="${esc(getProxyBase())}" placeholder="https://your-cyntria-site.pages.dev (optional)" />
+          <input id="custom-proxy-input" class="input-field" value="${esc(getProxyBase())}" placeholder="https://your-cyntria-site.workers.dev (optional)" />
           <button id="save-proxy-btn" class="btn-primary" style="padding:8px 16px; font-size:13px;">Save</button>
         </div>
-        ${state.pingResult ? `<div style="font-size:12px; color:var(--accent); font-weight:700;">Status: ${state.pingResult.online ? `Online (${state.pingResult.latencyMs}ms)` : "Offline / Blocked"}</div>` : ""}
+        ${state.pingResult ? `<div style="font-size:12px; color:var(--accent); font-weight:700; margin-top:4px;">Status: ${state.pingResult.online ? `Online (${state.pingResult.latencyMs}ms)` : "Offline / Blocked"}</div>` : ""}
       </div>
     </section>
   `;
@@ -643,14 +661,14 @@ function render() {
   }
 
   let html = "";
-  if (state.tab === "home") html = renderHome();
-  else if (state.tab === "search") html = renderSearch();
-  else if (state.tab === "tv") html = renderTv();
-  else if (state.tab === "shorts") html = renderShorts();
-  else if (state.tab === "profile") html = renderProfile();
+  if (state.nav === "home") html = renderHome();
+  else if (["movies", "series", "anime", "world"].includes(state.nav)) html = renderWorldOrCategory();
+  else if (state.nav === "tv") html = renderTv();
+  else if (state.nav === "shorts") html = renderShorts();
+  else if (state.nav === "profile") html = renderProfile();
 
   view.innerHTML = html;
-  if (state.tab === "shorts") setupReelsObserver();
+  if (state.nav === "shorts") setupReelsObserver();
 }
 
 function setupReelsObserver() {
@@ -690,13 +708,26 @@ function setupReelsObserver() {
 
 // ---------- Data Loaders ----------
 async function loadHome() {
-  state.homeLoading = true;
-  render();
+  // Instant render from disk snapshot if available
+  const snap = CyntriaApi.getCachedHomeSnapshot(state.lang, state.safeMode);
+  if (snap && !state.homeFeed) {
+    state.homeFeed = snap;
+    state.homeLoading = false;
+    render();
+    startHeroRotation();
+  } else {
+    state.homeLoading = !state.homeFeed;
+    render();
+  }
+
   try {
-    state.homeFeed = await CyntriaApi.getHome({ lang: state.lang, safeMode: state.safeMode, source: state.source });
+    const fresh = await CyntriaApi.getHome({ lang: state.lang, safeMode: state.safeMode });
+    if (fresh?.banners?.length || fresh?.sections?.length) {
+      state.homeFeed = fresh;
+    }
   } catch {}
   state.homeLoading = false;
-  render();
+  if (state.nav === "home") render();
   startHeroRotation();
 }
 
@@ -704,68 +735,37 @@ function startHeroRotation() {
   clearInterval(state.heroTimer);
   state.heroTimer = setInterval(() => {
     const len = state.homeFeed?.banners?.length || 0;
-    if (state.tab === "home" && state.homeCategory === "All" && len > 1 && !state.modal) {
-      state.heroIdx = (state.heroIdx + 1) % Math.min(6, len);
+    if (state.nav === "home" && len > 1 && !state.modal) {
+      state.heroIdx = (state.heroIdx + 1) % Math.min(7, len);
       render();
     }
   }, 6500);
 }
 
-async function selectHomeCategory(cat) {
-  state.homeCategory = cat;
-  if (cat === "All" || cat === "Live Sports") {
-    render();
-    return;
-  }
-  state.categoryItems = [];
-  state.categoryPage = 1;
-  state.categoryLoading = true;
-  render();
-  const items = await CyntriaApi.getCategoryTab(cat, 1, { lang: state.lang, safeMode: state.safeMode });
-  state.categoryItems = items;
-  state.categoryLoading = false;
-  render();
-}
-
-async function loadMoreHomeCategory() {
-  if (state.categoryLoading) return;
-  state.categoryLoading = true;
-  render();
-  const next = state.categoryPage + 1;
-  const more = await CyntriaApi.getCategoryTab(state.homeCategory, next, { lang: state.lang, safeMode: state.safeMode });
-  if (more.length) {
-    state.categoryPage = next;
-    const seen = new Set(state.categoryItems.map((i) => i.id));
-    state.categoryItems.push(...more.filter((i) => !seen.has(i.id)));
-  }
-  state.categoryLoading = false;
-  render();
-}
-
 async function loadExploreCatalog(page = 1) {
-  if (state.exploreLoading) return;
+  if (state.exploreLoading && page > 1) return;
   state.exploreLoading = true;
   if (page === 1) state.exploreItems = [];
   render();
 
   const items = state.searchQuery
-    ? await CyntriaApi.search(state.searchQuery, { page, lang: state.lang, safeMode: state.safeMode, source: state.source })
+    ? await CyntriaApi.search(state.searchQuery, { page, lang: state.lang, safeMode: state.safeMode })
     : await CyntriaApi.browseCatalog({
         category: state.browseCategory,
         genre: state.browseGenre,
         year: state.browseYear,
+        country: state.browseCountry,
         platform: state.browsePlatform,
         page,
         lang: state.lang,
-        safeMode: state.safeMode,
-        source: state.source
+        safeMode: state.safeMode
       });
 
   if (page === 1) {
     state.exploreItems = items;
   } else {
-    const seen = new Set(state.exploreItems.map((i) => `${i.source}:${i.id}`));
-    state.exploreItems.push(...items.filter((i) => !seen.has(`${i.source}:${i.id}`)));
+    const seen = new Set(state.exploreItems.map((i) => i.id));
+    state.exploreItems.push(...items.filter((i) => !seen.has(i.id)));
   }
   state.explorePage = page;
   state.exploreLoading = false;
@@ -782,7 +782,7 @@ async function loadTv(force = false) {
   render();
   if (list.length) {
     state.tvChannels = await attachTvLogos(list);
-    if (state.tab === "tv") render();
+    if (state.nav === "tv") render();
   }
 }
 
@@ -798,7 +798,7 @@ async function loadReels(page = 1) {
   }
   state.reelsPage = page;
   state.reelsLoading = false;
-  if (state.tab === "shorts") render();
+  if (state.nav === "shorts") render();
 }
 
 // ---------- Player & Detail Modal ----------
@@ -814,7 +814,7 @@ function updateModalStatus(msg, retryBtn = false) {
   st.innerHTML = `
     ${retryBtn ? "" : `<div class="spinner"></div>`}
     <div style="font-size:13.5px; font-weight:700; color:#fff;">${esc(msg)}</div>
-    ${retryBtn ? `<button id="retry-stream-btn" class="btn-primary" style="padding:8px 18px; font-size:13px;">↻ Try Next Stream</button>` : ""}
+    ${retryBtn ? `<button id="retry-stream-btn" class="btn-primary" style="padding:8px 18px; font-size:13px;">Try Next Quality</button>` : ""}
   `;
 }
 
@@ -829,7 +829,7 @@ function playCurrentStream() {
     return;
   }
 
-  updateModalStatus(`Loading ${stream.label}...`);
+  updateModalStatus(`Connecting ${stream.label}...`);
   let startSec = 0;
   if (m.kind === "media") {
     const hist = LibraryStore.getHistory().find((h) => h.id === m.item.id && h.season === m.season && h.episode === m.episode);
@@ -862,7 +862,7 @@ function playCurrentStream() {
         renderDetailBody();
         playCurrentStream();
       } else {
-        updateModalStatus("All streams failed or were blocked by upstream. Try switching server or setting a proxy.", true);
+        updateModalStatus("Stream unavailable right now. Try another quality or episode.", true);
       }
     }
   });
@@ -879,7 +879,7 @@ function renderDetailBody() {
       <div>
         <span class="badge-accent" style="background:#ef4444;">LIVE TV</span>
         <h2 style="font-family:var(--font-display); font-size:24px; margin:8px 0 4px;">${esc(ch.name)}</h2>
-        <div style="font-size:13px; color:var(--text-secondary);">${esc(ch.group)} • ${m.streams.length} available feeds</div>
+        <div style="font-size:13px; color:var(--text-secondary);">${esc(ch.group)} • ${m.streams.length} live feeds</div>
       </div>
       <div>
         <div style="font-size:12px; font-weight:700; color:var(--text-muted); margin-bottom:8px;">SWITCH LIVE FEED</div>
@@ -910,7 +910,7 @@ function renderDetailBody() {
   const reminded = LibraryStore.isReminded(item);
   const currentStream = m.streams[m.streamIdx];
   const dlHref = currentStream && currentStream.format !== "HLS"
-    ? safeUrl(proxiedUrl(currentStream.url, currentStream.headers || {}, `${item.title.replace(/[^a-z0-9]+/gi, "_")}.mp4`))
+    ? safeHttp(proxiedUrl(currentStream.url, currentStream.headers || {}, `${item.title.replace(/[^a-z0-9]+/gi, "_")}.mp4`))
     : "";
 
   const activeSeason = d.seasons.find((s) => s.seasonNumber === m.season) || d.seasons[0];
@@ -923,25 +923,26 @@ function renderDetailBody() {
           ${item.year ? `<span class="pill-dark">${esc(item.year)}</span>` : ""}
           ${item.rating ? `<span class="pill-dark">★ ${esc(item.rating)}</span>` : ""}
           ${d.durationText ? `<span class="pill-dark">${esc(d.durationText)}</span>` : ""}
+          ${item.country ? `<span class="pill-dark">${esc(item.country)}</span>` : ""}
         </div>
         <h2 style="font-family:var(--font-display); font-size:clamp(22px,3vw,30px); margin:0 0 6px;">${esc(item.title)}</h2>
         ${item.genres?.length ? `<div style="font-size:12.5px; color:var(--text-secondary);">${esc(item.genres.join(" • "))}</div>` : ""}
       </div>
       <div class="control-row">
-        <button id="modal-watchlist-btn" class="chip ${inWatchlist ? "active" : ""}">${inWatchlist ? "✓ In My List" : "+ My List"}</button>
-        <button id="modal-remind-btn" class="chip ${reminded ? "active" : ""}">${reminded ? "🔔 Reminded" : "🔔 Remind"}</button>
-        ${dlHref ? `<a href="${dlHref}" download class="btn-primary" style="text-decoration:none; padding:8px 16px; font-size:13px;">⬇ Download MP4</a>` : ""}
+        <button id="modal-watchlist-btn" class="chip ${inWatchlist ? "active" : ""}">${inWatchlist ? `${SVG.check} In My List` : `${SVG.plus} My List`}</button>
+        <button id="modal-remind-btn" class="chip ${reminded ? "active" : ""}">${reminded ? "Reminded" : "Remind Me"}</button>
+        ${dlHref ? `<a href="${dlHref}" download class="btn-primary" style="text-decoration:none; padding:8px 16px; font-size:13px;">${SVG.dl} Download MP4</a>` : ""}
       </div>
     </div>
 
     ${d.synopsis ? `<p style="margin:0; font-size:14px; line-height:1.55; color:var(--text-secondary);">${esc(d.synopsis)}</p>` : ""}
 
     <div>
-      <div style="font-size:12px; font-weight:700; color:var(--text-muted); margin-bottom:8px;">SERVERS &amp; QUALITY ${m.loadingStreams ? "(Resolving...)" : ""}</div>
+      <div style="font-size:12px; font-weight:700; color:var(--text-muted); margin-bottom:8px;">QUALITY ${m.loadingStreams ? "(Loading...)" : ""}</div>
       <div class="control-row">
         ${m.streams.length
           ? m.streams.map((s, i) => `<button class="chip ${i === m.streamIdx ? "active" : ""}" data-pick-stream="${i}">${esc(s.label)}</button>`).join("")
-          : `<span style="font-size:13px; color:var(--text-secondary);">${m.loadingStreams ? "Fetching streams..." : "No stream links returned."}</span>`}
+          : `<span style="font-size:13px; color:var(--text-secondary);">${m.loadingStreams ? "Fetching MovieBox streams..." : "No stream links returned."}</span>`}
       </div>
     </div>
 
@@ -987,7 +988,7 @@ function renderDetailBody() {
            <div class="cast-row">
              ${d.cast.map((c, i) => `
                <div class="cast-card" data-open-staff="${i}">
-                 ${safeUrl(c.avatarUrl) ? `<img src="${safeUrl(c.avatarUrl)}" alt="${esc(c.name)}" loading="lazy" />` : `<div style="width:62px;height:62px;border-radius:99px;background:var(--surface-variant);margin:0 auto;display:flex;align-items:center;justify-content:center;font-weight:800;">${esc(c.name.slice(0, 2))}</div>`}
+                 ${c.avatarUrl ? `<img src="${esc(posterUrl(c.avatarUrl))}" alt="${esc(c.name)}" loading="lazy" />` : `<div style="width:62px;height:62px;border-radius:99px;background:var(--surface-variant);margin:0 auto;display:flex;align-items:center;justify-content:center;font-weight:800;">${esc(c.name.slice(0, 2))}</div>`}
                  <div style="font-size:11.5px; font-weight:700; margin-top:5px;">${esc(c.name)}</div>
                  <div style="font-size:10px; color:var(--text-muted);">${esc(c.role)}</div>
                </div>
@@ -1009,13 +1010,16 @@ async function openMediaModal(item) {
   $("detail-modal").classList.remove("hidden");
   document.body.style.overflow = "hidden";
   const hist = LibraryStore.getHistory().find((h) => h.id === item.id);
+  const isLikelySeries = ["SERIES", "ANIME", "DRAMA"].includes(item.mediaType);
+  const initSe = hist?.season ?? (isLikelySeries ? 1 : 0);
+  const initEp = hist?.episode ?? (isLikelySeries ? 1 : 0);
 
   state.modal = {
     kind: "media",
     item,
     detail: null,
-    season: hist?.season || 0,
-    episode: hist?.episode || 0,
+    season: initSe,
+    episode: initEp,
     streams: [],
     captions: [],
     streamIdx: 0,
@@ -1026,21 +1030,29 @@ async function openMediaModal(item) {
     isPlaying: false
   };
   updateMiniPlayer();
-  updateModalStatus("Loading details & stream servers...");
+  updateModalStatus("Loading stream...");
   renderDetailBody();
 
-  const detail = await CyntriaApi.getDetail(item, { lang: state.lang, safeMode: state.safeMode });
+  // Fetch Detail + Streams in parallel so movies start playing almost instantly
+  const detailPromise = CyntriaApi.getDetail(item, { lang: state.lang, safeMode: state.safeMode });
+  const initialStreamsPromise = CyntriaApi.getStreams(item, initSe, initEp, { lang: state.lang });
+
+  const [detail, initialStreams] = await Promise.all([detailPromise, initialStreamsPromise]);
   if (!state.modal || state.modal.item.id !== item.id) return;
+
   state.modal.detail = detail;
-  if (detail.seasons.length) {
-    if (!state.modal.season) state.modal.season = detail.seasons[0].seasonNumber;
-    if (!state.modal.episode) state.modal.episode = detail.seasons.find((s) => s.seasonNumber === state.modal.season)?.episodes?.[0]?.episode || 1;
-  } else {
-    state.modal.season = 0;
-    state.modal.episode = 0;
+  if (detail.seasons.length && (state.modal.season === 0 || state.modal.episode === 0)) {
+    state.modal.season = detail.seasons[0].seasonNumber;
+    state.modal.episode = detail.seasons[0].episodes?.[0]?.episode || 1;
+    await resolveAndPlayEpisode();
+    return;
   }
 
-  await resolveAndPlayEpisode();
+  state.modal.streams = initialStreams.streams;
+  state.modal.captions = initialStreams.captions;
+  state.modal.loadingStreams = false;
+  renderDetailBody();
+  playCurrentStream();
 }
 
 async function resolveAndPlayEpisode() {
@@ -1051,9 +1063,9 @@ async function resolveAndPlayEpisode() {
   m.streamIdx = 0;
   m.captionIdx = -1;
   renderDetailBody();
-  updateModalStatus("Resolving video streams...");
+  updateModalStatus("Loading episode stream...");
 
-  const { streams, captions } = await CyntriaApi.getStreams(m.detail, m.season, m.episode, { lang: state.lang });
+  const { streams, captions } = await CyntriaApi.getStreams(m.detail.item || m.item, m.season, m.episode, { lang: state.lang });
   if (!state.modal || state.modal.item.id !== m.item.id) return;
   m.streams = streams;
   m.captions = captions;
@@ -1151,12 +1163,12 @@ function updateMiniPlayer() {
   }
   bar.classList.remove("hidden");
   const title = m.kind === "tv" ? m.channel.name : m.kind === "sports" ? `${m.match.homeTeam} vs ${m.match.awayTeam}` : m.item.title;
-  const poster = m.kind === "tv" ? m.channel.logo : m.kind === "media" ? (m.item.backdropUrl || m.item.posterUrl) : "";
+  const poster = m.kind === "tv" ? m.channel.logo : m.kind === "media" ? posterUrl(m.item.backdropUrl || m.item.posterUrl) : "";
   $("mini-title").textContent = title;
   $("mini-sub").textContent = m.kind === "media" && m.episode > 0 ? `S${m.season} • E${m.episode}` : "Now Playing • Tap to expand";
-  $("mini-poster").src = safeUrl(poster) || "/assets/cyntria-logo.svg";
+  $("mini-poster").src = safeHttp(poster) || "/assets/cyntria-logo.svg";
   const video = $("player-video");
-  $("mini-toggle-btn").textContent = video?.paused ? "▶" : "⏸";
+  $("mini-toggle-btn").innerHTML = video?.paused ? SVG.play : SVG.pause;
 }
 
 async function openStaffModal(member) {
@@ -1226,43 +1238,65 @@ let suggestTimer = null;
 document.addEventListener("click", (e) => {
   const t = e.target;
 
-  const navBtn = t.closest("[data-tab]");
+  if (!t.closest("#nav-search-form")) {
+    $("nav-suggest-pop")?.classList.add("hidden");
+  }
+
+  const navBtn = t.closest("[data-nav]");
   if (navBtn) {
     e.preventDefault();
-    switchTab(navBtn.dataset.tab);
+    navigate(navBtn.dataset.nav);
     return;
   }
 
-  if (t.closest("#brand-home")) {
-    e.preventDefault();
-    switchTab("home");
-    return;
-  }
-  if (t.closest("#header-theme-btn")) { setTheme(state.themeIdx + 1); return; }
-  if (t.closest("#header-search-btn")) { switchTab("search"); setTimeout(() => $("search-input")?.focus(), 80); return; }
+  if (t.closest("#brand-home")) { e.preventDefault(); navigate("home"); return; }
+  if (t.closest("#header-library-btn")) { navigate("profile"); return; }
   if (t.closest("#dismiss-announcement")) { state.announcementDismissed = true; render(); return; }
 
-  const homeCat = t.closest("[data-home-cat]");
-  if (homeCat) { selectHomeCategory(homeCat.dataset.homeCat); return; }
-  if (t.closest("#home-load-more")) { loadMoreHomeCategory(); return; }
+  const scrollBtn = t.closest("[data-scroll-row]");
+  if (scrollBtn) {
+    const row = $(`row-${scrollBtn.dataset.scrollRow}`);
+    if (row) row.scrollBy({ left: Number(scrollBtn.dataset.dir) * Math.max(360, row.clientWidth * 0.78), behavior: "smooth" });
+    return;
+  }
 
+  const quickC = t.closest("[data-quick-country]");
+  if (quickC) {
+    state.browseCountry = quickC.dataset.quickCountry;
+    state.browseCategory = "movies";
+    state.browsePlatform = null;
+    state.searchQuery = "";
+    state.nav = "world";
+    syncNavUI();
+    loadExploreCatalog(1);
+    return;
+  }
+
+  if (t.closest("#hero-prev")) {
+    const len = Math.min(7, state.homeFeed?.banners?.length || 1);
+    state.heroIdx = (state.heroIdx - 1 + len) % len;
+    render();
+    return;
+  }
+  if (t.closest("#hero-next")) {
+    const len = Math.min(7, state.homeFeed?.banners?.length || 1);
+    state.heroIdx = (state.heroIdx + 1) % len;
+    render();
+    return;
+  }
   const dot = t.closest("[data-hero-dot]");
   if (dot) { state.heroIdx = Number(dot.dataset.heroDot); render(); return; }
 
   if (t.closest("#hero-watchlist-btn")) {
     const banners = state.homeFeed?.banners || [];
     const h = banners[state.heroIdx % Math.max(1, banners.length)];
-    if (h) {
-      LibraryStore.toggleWatchlist(h);
-      render();
-    }
+    if (h) { LibraryStore.toggleWatchlist(h); render(); }
     return;
   }
 
   const mediaEl = t.closest("[data-open-media]");
   if (mediaEl) {
-    const key = `${mediaEl.dataset.source || "moviebox"}::${mediaEl.dataset.openMedia}`;
-    const item = itemRegistry.get(key);
+    const item = itemRegistry.get(mediaEl.dataset.openMedia);
     if (item) {
       $("staff-modal").classList.add("hidden");
       openMediaModal(item);
@@ -1283,15 +1317,31 @@ document.addEventListener("click", (e) => {
   const pickQ = t.closest("[data-pick-query]");
   if (pickQ) {
     state.searchQuery = pickQ.dataset.pickQuery;
-    state.suggestions = [];
+    $("nav-search-input").value = state.searchQuery;
+    $("nav-suggest-pop")?.classList.add("hidden");
     LibraryStore.addSearch(state.searchQuery);
+    state.nav = "world";
+    syncNavUI();
     loadExploreCatalog(1);
     return;
   }
 
-  if (t.closest("#search-clear-btn")) {
+  if (t.closest("#reset-filters-btn")) {
     state.searchQuery = "";
-    state.suggestions = [];
+    $("nav-search-input").value = "";
+    state.browseCountry = "All";
+    state.browsePlatform = null;
+    state.browseGenre = "All";
+    state.browseYear = "All";
+    loadExploreCatalog(1);
+    return;
+  }
+
+  const countryBtn = t.closest("[data-country]");
+  if (countryBtn) {
+    state.browseCountry = countryBtn.dataset.country;
+    state.browsePlatform = null;
+    state.searchQuery = "";
     loadExploreCatalog(1);
     return;
   }
@@ -1327,7 +1377,7 @@ document.addEventListener("click", (e) => {
   if (t.closest("[data-reel-mute]")) {
     state.reelsMuted = !state.reelsMuted;
     document.querySelectorAll(".reel-slide video").forEach((v) => { v.muted = state.reelsMuted; });
-    document.querySelectorAll("[data-reel-mute]").forEach((b) => { b.textContent = state.reelsMuted ? "🔇" : "🔊"; });
+    document.querySelectorAll("[data-reel-mute]").forEach((b) => { b.innerHTML = state.reelsMuted ? SVG.volOff : SVG.volOn; });
     return;
   }
 
@@ -1458,13 +1508,7 @@ document.addEventListener("click", (e) => {
 
 document.addEventListener("change", (e) => {
   const t = e.target;
-  if (t.id === "header-server-select" || t.id === "profile-server-select") {
-    state.source = t.value;
-    localStorage.setItem("cyntria_source", state.source);
-    syncHeaderControls();
-    loadHome();
-    if (state.tab === "search") loadExploreCatalog(1);
-  } else if (t.id === "profile-lang-select") {
+  if (t.id === "profile-lang-select") {
     state.lang = t.value;
     localStorage.setItem("cyntria_lang", state.lang);
     loadHome();
@@ -1490,44 +1534,43 @@ document.addEventListener("input", (e) => {
     render();
     const inp = $("tv-search-input");
     if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-  } else if (t.id === "search-input") {
-    state.searchQuery = t.value;
+  } else if (t.id === "nav-search-input") {
     clearTimeout(suggestTimer);
     const q = t.value.trim();
+    const pop = $("nav-suggest-pop");
     if (q.length < 2) {
-      state.suggestions = [];
+      pop?.classList.add("hidden");
       return;
     }
     suggestTimer = setTimeout(async () => {
-      state.suggestions = await CyntriaApi.suggest(q, { lang: state.lang, safeMode: state.safeMode });
-      const cur = $("search-input");
-      if (cur && cur.value.trim() === q) {
-        const listEl = document.querySelector(".suggest-list");
-        if (listEl) {
-          listEl.innerHTML = state.suggestions.map((s) => `<button class="suggest-item" data-pick-query="${esc(s)}">🔎 ${esc(s)}</button>`).join("");
-        } else {
-          render();
-          const re = $("search-input");
-          if (re) { re.focus(); re.setSelectionRange(re.value.length, re.value.length); }
-        }
+      const list = await CyntriaApi.suggest(q, { lang: state.lang, safeMode: state.safeMode });
+      if ($("nav-search-input")?.value.trim() === q && list.length && pop) {
+        pop.innerHTML = list.map((s) => `<button type="button" class="suggest-item" data-pick-query="${esc(s)}">${esc(s)}</button>`).join("");
+        pop.classList.remove("hidden");
+      } else {
+        pop?.classList.add("hidden");
       }
-    }, 320);
+    }, 260);
   }
 });
 
 document.addEventListener("submit", (e) => {
-  if (e.target.id === "search-form") {
+  if (e.target.id === "nav-search-form") {
     e.preventDefault();
-    const q = ($("search-input")?.value || "").trim();
+    const q = ($("nav-search-input")?.value || "").trim();
+    if (!q) return;
+    $("nav-suggest-pop")?.classList.add("hidden");
     state.searchQuery = q;
-    state.suggestions = [];
-    if (q) LibraryStore.addSearch(q);
+    LibraryStore.addSearch(q);
+    state.nav = "world";
+    syncNavUI();
     loadExploreCatalog(1);
   }
 });
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    $("nav-suggest-pop")?.classList.add("hidden");
     if (!$("pin-modal").classList.contains("hidden")) { $("pin-modal").classList.add("hidden"); return; }
     if (!$("staff-modal").classList.contains("hidden")) { $("staff-modal").classList.add("hidden"); return; }
     if (state.modal && !state.modal.minimized) { closeModal(true); return; }
@@ -1546,31 +1589,29 @@ document.addEventListener("keydown", (e) => {
 // ---------- Boot ----------
 async function boot() {
   applyPalette(state.themeIdx);
-  syncHeaderControls();
   registerServiceWorker();
 
-  const hashTab = window.location.hash.replace("#", "");
-  if (["home", "search", "tv", "shorts", "profile"].includes(hashTab)) {
-    state.tab = hashTab;
-    syncHeaderControls();
+  const hash = window.location.hash.replace("#", "");
+  if (["home", "movies", "series", "anime", "world", "tv", "shorts", "profile"].includes(hash)) {
+    state.nav = hash;
   }
-
-  render();
+  syncNavUI();
 
   CyntriaApi.fetchRemoteConfig().then((cfg) => {
     if (cfg) {
       state.remoteConfig = cfg;
-      render();
+      if (state.nav === "home") render();
     }
   });
   CyntriaApi.getExploreMeta({ lang: state.lang, safeMode: state.safeMode }).then((meta) => {
     state.exploreMeta = meta;
-    if (state.tab === "search") render();
+    if (["movies", "series", "anime", "world"].includes(state.nav)) render();
   });
 
   await loadHome();
-  if (state.tab === "tv") loadTv(false);
-  if (state.tab === "shorts") loadReels(1);
+  if (["movies", "series", "anime", "world"].includes(state.nav)) navigate(state.nav);
+  else if (state.nav === "tv") loadTv(false);
+  else if (state.nav === "shorts") loadReels(1);
 }
 
 boot();

@@ -63,7 +63,9 @@ export async function onRequest(context) {
     });
   }
 
-  const ref = reqUrl.searchParams.get("ref") || "";
+  const hostLower = parsed.hostname.toLowerCase();
+  const isMbCdn = hostLower.includes("aoneroom.com") || hostLower.includes("hakunaymatata.com") || hostLower.includes("moviebox");
+  const ref = reqUrl.searchParams.get("ref") || (isMbCdn ? "https://movie-box.co/" : "");
   const ua =
     reqUrl.searchParams.get("ua") ||
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -118,12 +120,19 @@ export async function onRequest(context) {
     }
 
     const outHeaders = new Headers(corsHeaders());
-    for (const h of ["content-type", "content-length", "content-range", "accept-ranges", "cache-control"]) {
+    for (const h of ["content-type", "content-length", "content-range", "accept-ranges"]) {
       const val = upstream.headers.get(h);
       if (val) outHeaders.set(h, val);
     }
+    const isImage = ct.startsWith("image/") || /\.(jpg|jpeg|png|webp|avif|gif|svg)(\?|$)/i.test(parsed.pathname);
+    if (isImage && upstream.ok) {
+      outHeaders.set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400");
+    } else {
+      const cc = upstream.headers.get("cache-control");
+      if (cc) outHeaders.set("Cache-Control", cc);
+    }
     if (!outHeaders.has("content-type")) {
-      outHeaders.set("content-type", "application/octet-stream");
+      outHeaders.set("content-type", isImage ? "image/jpeg" : "application/octet-stream");
     }
     if (dl) {
       outHeaders.set("Content-Disposition", `attachment; filename="${dlName}"`);

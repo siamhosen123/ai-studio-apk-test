@@ -10,6 +10,23 @@ const MATURE_KEYWORDS = [
 ];
 const MATURE_RE = /\b(sex|sexy|sexual|adult|adults|bdsm|fetish|milf|nsfw|jav|av idol|r18|r-18|xxx)\b/i;
 
+export const WORLD_COUNTRIES = [
+  { id: "All", label: "All World" },
+  { id: "United States", label: "Hollywood" },
+  { id: "India", label: "Bollywood" },
+  { id: "Bangladesh", label: "Bangla" },
+  { id: "Korea", label: "K-Drama" },
+  { id: "Japan", label: "Anime & JP" },
+  { id: "China", label: "Chinese" },
+  { id: "Turkey", label: "Turkish" },
+  { id: "United Kingdom", label: "UK" },
+  { id: "Spain", label: "Spanish" },
+  { id: "France", label: "French" },
+  { id: "Thailand", label: "Thai" },
+  { id: "Indonesia", label: "Indonesian" },
+  { id: "Pakistan", label: "Pakistani" }
+];
+
 export function isSafeText(text = "") {
   const lower = String(text).toLowerCase();
   if (MATURE_KEYWORDS.some((k) => lower.includes(k))) return false;
@@ -34,6 +51,27 @@ export function proxiedUrl(targetUrl, headers = {}, downloadName = "") {
     p.set("name", downloadName);
   }
   return `${getProxyBase()}/api/proxy?${p.toString()}`;
+}
+
+// Guarantees posters/backdrops load in browsers even when MovieBox CDNs block direct hotlinking
+export function posterUrl(rawUrl) {
+  if (!rawUrl || !rawUrl.startsWith("http")) return "";
+  return proxiedUrl(rawUrl, { Referer: "https://movie-box.co/" });
+}
+
+// Fast in-memory cache so tab switches and re-opens are instant
+const memCache = new Map();
+function getMem(key) {
+  const hit = memCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.exp) {
+    memCache.delete(key);
+    return null;
+  }
+  return hit.val;
+}
+function setMem(key, val, ttlMs = 180_000) {
+  memCache.set(key, { val, exp: Date.now() + ttlMs });
 }
 
 async function mbFetch(action, params = {}) {
@@ -84,31 +122,36 @@ function detectMediaType(obj) {
   return "MOVIE";
 }
 
-export function parseMediaItem(obj, defaultSource = "moviebox") {
+function cleanBrandTitle(t = "") {
+  return String(t)
+    .replace(/movie\s*box/gi, "Cyntria")
+    .replace(/movie\s*link\s*bd/gi, "Cyntria");
+}
+
+export function parseMediaItem(obj) {
   if (!obj || typeof obj !== "object") return null;
   const title = firstNonBlank(obj, "title", "name", "subjectTitle", "movieTitle", "label");
   if (!title) return null;
   const id = firstNonBlank(obj, "subjectId", "id", "movieId", "slug", "detailPath", "url") || title;
-  const posterUrl = extractImageUrl(obj, "poster", "posterUrl", "cover", "coverUrl", "thumbnail", "thumb", "image", "img", "verticalCover", "pic");
-  let backdropUrl = extractImageUrl(obj, "backdrop", "backdropUrl", "banner", "bannerUrl", "horizontalCover", "still", "cover");
-  if (!backdropUrl) backdropUrl = posterUrl;
+  const poster = extractImageUrl(obj, "poster", "posterUrl", "cover", "coverUrl", "thumbnail", "thumb", "image", "img", "verticalCover", "pic");
+  const backdrop = extractImageUrl(obj, "backdrop", "backdropUrl", "banner", "bannerUrl", "horizontalCover", "still", "cover") || poster;
   const ratingRaw = firstNonBlank(obj, "imdbRatingValue", "rating", "score", "imdb", "voteAverage");
-  const rating = ratingRaw === "0" || ratingRaw === "0.0" ? "" : ratingRaw.slice(0, 5);
+  const rating = ratingRaw === "0" || ratingRaw === "0.0" ? "" : ratingRaw.slice(0, 4);
   const releaseDate = firstNonBlank(obj, "releaseDate", "release_date", "airDate", "date");
   let year = firstNonBlank(obj, "year", "releaseYear");
   if (!year && /^\d{4}/.test(releaseDate)) year = releaseDate.slice(0, 4);
   const genresRaw = firstNonBlank(obj, "genre", "genres");
   const genres = Array.isArray(obj.genres)
-    ? obj.genres.filter(Boolean)
-    : genresRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    ? obj.genres.map((g) => (typeof g === "string" ? g : firstNonBlank(g, "name", "title"))).filter(Boolean)
+    : genresRaw.split(/[,/|]/).map((s) => s.trim()).filter(Boolean);
 
   return {
     id,
     title,
-    posterUrl,
-    backdropUrl,
+    posterUrl: poster,
+    backdropUrl: backdrop,
     mediaType: detectMediaType(obj),
-    source: firstNonBlank(obj, "source", "provider", "site") || defaultSource,
+    source: "moviebox",
     year,
     rating,
     languageBadge: firstNonBlank(obj, "languageBadge", "lang", "audioLanguage", "countryName"),
@@ -122,31 +165,50 @@ export function parseMediaItem(obj, defaultSource = "moviebox") {
 }
 
 function collectMediaArray(root, safeMode) {
-  const data = root?.data ?? root;
-  const candidates =
-    data?.items ||
-    data?.list ||
-    data?.subjectList ||
-    data?.results ||
-    data?.records ||
-    (Array.isArray(data) ? data : []);
   const out = [];
   const seen = new Set();
-  for (const row of candidates) {
-    const item = parseMediaItem(row?.subject || row);
-    if (!item) continue;
-    if (safeMode && !isSafeText(`${item.title} ${item.genres.join(" ")}`)) continue;
-    if (!seen.has(item.id)) {
-      seen.add(item.id);
-      out.push(item);
+
+  const pushRows = (arr) => {
+    if (!Array.isArray(arr)) return;
+    for (const row of arr) {
+      const target = row?.subject || row?.item || row;
+      const item = parseMediaItem(target);
+      if (!item) continue;
+      if (safeMode && !isSafeText(`${item.title} ${item.detailPath} ${item.genres.join(" ")}`)) continue;
+      const k = `${item.id.toLowerCase()}:${item.title.toLowerCase()}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(item);
+      }
     }
-  }
+  };
+
+  const walk = (node, depth = 0) => {
+    if (!node || depth > 5) return;
+    if (Array.isArray(node)) {
+      pushRows(node);
+      return;
+    }
+    if (typeof node === "object") {
+      for (const k of ["subjectList", "items", "subjects", "results", "list", "movies", "series", "records", "catalog"]) {
+        if (Array.isArray(node[k]) && node[k].length) pushRows(node[k]);
+      }
+      if (Array.isArray(node.monthList)) {
+        for (const m of node.monthList) {
+          if (Array.isArray(m?.subjects)) pushRows(m.subjects);
+        }
+      }
+      if (node.data && typeof node.data === "object") walk(node.data, depth + 1);
+    }
+  };
+
+  walk(root, 0);
   return out;
 }
 
 function parseSports(root) {
   const data = root?.data ?? root;
-  const arr = data?.matchList || data?.list || data?.items || (Array.isArray(data) ? data : []);
+  const arr = data?.matchList || data?.liveList || data?.matches || data?.list || data?.items || (Array.isArray(data) ? data : []);
   return arr.map((m, i) => {
     const homeTeam = firstNonBlank(m, "homeName", "homeTeam", "team1", "home") || m?.home?.name || "Team A";
     const awayTeam = firstNonBlank(m, "awayName", "awayTeam", "team2", "away") || m?.away?.name || "Team B";
@@ -179,14 +241,19 @@ function parseHomeBundle(bundle, safeMode) {
   for (let i = 0; i < ops.length; i++) {
     const op = ops[i];
     const type = String(op.type || "").toUpperCase();
-    const opTitle = firstNonBlank(op, "title", "name");
-    if (type === "BANNER" && Array.isArray(op.banner?.items)) {
-      for (const b of op.banner.items) {
-        const sub = b.subject ? { ...b, ...b.subject } : b;
+    const opTitle = cleanBrandTitle(firstNonBlank(op, "title", "name", "heading"));
+    if (type === "BANNER" || Array.isArray(op.banner?.items)) {
+      const bItems = op.banner?.items || op.items || [];
+      for (const b of bItems) {
+        const sub = b.subject ? { ...b.subject } : b;
         const item = parseMediaItem(sub);
-        if (item && (!safeMode || isSafeText(item.title))) banners.push(item);
+        if (!item) continue;
+        const bImg = extractImageUrl(b, "image", "banner", "backdrop", "cover", "poster") || item.backdropUrl;
+        item.backdropUrl = bImg || item.posterUrl;
+        if (!item.posterUrl) item.posterUrl = bImg;
+        if (!safeMode || isSafeText(item.title)) banners.push(item);
       }
-      continue;
+      if (type === "BANNER") continue;
     }
     const list = op.subjects || op.items || op.subjectList || op.customData?.items || [];
     if (Array.isArray(list) && list.length) {
@@ -200,7 +267,7 @@ function parseHomeBundle(bundle, safeMode) {
       if (items.length) {
         sections.push({
           id: firstNonBlank(op, "id", "opId") || `sec_${i}`,
-          title: opTitle || "Featured",
+          title: opTitle || "Featured Picks",
           items
         });
       }
@@ -212,66 +279,11 @@ function parseHomeBundle(bundle, safeMode) {
   const upcoming = collectMediaArray(bundle?.upcoming, safeMode);
   const sportsMatches = parseSports(bundle?.sports);
 
-  if (!banners.length) banners = trending.slice(0, 6);
+  if (!banners.length) banners = (trending.length ? trending : sections[0]?.items || []).slice(0, 7);
   if (!sections.length && trending.length) {
-    sections.push({ id: "trending_sec", title: "Trending Now", items: trending });
+    sections.push({ id: "trending_sec", title: "Trending Worldwide", items: trending });
   }
-  return { banners, sections, sportsMatches, upcomingItems: upcoming, trendingItems: trending, rankingItems: ranking };
-}
-
-// Server 2 Client (proxied via /api/mb?action=s2 to prevent CORS)
-let server2Base = "https://cinedor-server2.khanbhai19u.workers.dev";
-
-export function updateServer2Base(raw = "") {
-  const first = raw
-    .split(/[, \n;]+/)
-    .map((s) => s.trim().replace(/\/+$/, ""))
-    .find((s) => s.startsWith("https://"));
-  if (first) server2Base = first;
-}
-
-async function callServer2(path) {
-  try {
-    return await mbFetch("s2", { base: server2Base, path });
-  } catch {
-    try {
-      const r = await fetch(`${server2Base}${path}`);
-      if (r.ok) return r.json();
-    } catch {}
-    return null;
-  }
-}
-
-function parseServer2Items(json, safeMode) {
-  const arr = Array.isArray(json?.items) ? json.items : [];
-  const out = [];
-  const seen = new Set();
-  for (const o of arr) {
-    const path = firstNonBlank(o, "path");
-    const title = firstNonBlank(o, "title");
-    if (!path || !title) continue;
-    if (safeMode && !isSafeText(title)) continue;
-    if (seen.has(path)) continue;
-    seen.add(path);
-    const isSeries = !path.startsWith("/movie/") && (/^\/(series|drama|anime)\//.test(path) || /season|episode|\bS\d+/i.test(title));
-    const ym = title.match(/(19|20)\d{2}/);
-    out.push({
-      id: path,
-      title,
-      posterUrl: firstNonBlank(o, "poster"),
-      backdropUrl: firstNonBlank(o, "poster"),
-      mediaType: isSeries ? "SERIES" : "MOVIE",
-      source: "movielinkbd",
-      year: ym ? ym[0] : "",
-      rating: "",
-      languageBadge: "Server 2",
-      qualityBadge: "",
-      genres: [],
-      detailPath: path,
-      description: ""
-    });
-  }
-  return out;
+  return { banners: banners.slice(0, 8), sections, sportsMatches, upcomingItems: upcoming, trendingItems: trending, rankingItems: ranking };
 }
 
 export const CyntriaApi = {
@@ -284,7 +296,9 @@ export const CyntriaApi = {
   },
 
   async fetchRemoteConfig() {
-    const ts = Math.floor(Date.now() / 30000);
+    const cached = getMem("remote_cfg");
+    if (cached) return cached;
+    const ts = Math.floor(Date.now() / 60000);
     const urls = [
       `https://cyntria-web.onrender.com/api/config?t=${ts}`,
       `https://raw.githubusercontent.com/siamhosen123/cyntria-apk/main/console/app-config.json?t=${ts}`
@@ -294,7 +308,7 @@ export const CyntriaApi = {
         const r = await fetch(proxiedUrl(u));
         if (r.ok) {
           const cfg = await r.json();
-          if (cfg?.server2Url) updateServer2Base(cfg.server2Url);
+          setMem("remote_cfg", cfg, 180_000);
           return cfg;
         }
       } catch {}
@@ -302,50 +316,69 @@ export const CyntriaApi = {
     return null;
   },
 
-  async getHome({ lang = "en", safeMode = true, source = "all" } = {}) {
-    const [bundle, s2Json] = await Promise.all([
-      mbFetch("home", { lang }).catch(() => null),
-      callServer2("/home")
-    ]);
+  getCachedHomeSnapshot(lang = "en", safeMode = true) {
+    try {
+      const raw = localStorage.getItem(`cyntria_home_v2_${lang}_${safeMode}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed?.feed || null;
+    } catch {
+      return null;
+    }
+  },
+
+  async getHome({ lang = "en", safeMode = true, force = false } = {}) {
+    const key = `home_${lang}_${safeMode}`;
+    if (!force) {
+      const mem = getMem(key);
+      if (mem) return mem;
+    }
+    const bundle = await mbFetch("home", { lang }).catch(() => null);
     const feed = parseHomeBundle(bundle || {}, safeMode);
-    const s2Items = parseServer2Items(s2Json, safeMode);
-    if (s2Items.length) {
-      const s2Sec = { id: "s2_fresh", title: "Fresh Server 2 Picks", items: s2Items };
-      if (source === "movielinkbd") {
-        feed.sections = [s2Sec];
-        feed.banners = s2Items.slice(0, 6);
-      } else if (source === "all") {
-        feed.sections.splice(Math.min(1, feed.sections.length), 0, s2Sec);
-      }
+    if (feed.banners.length || feed.sections.length) {
+      setMem(key, feed, 180_000);
+      try {
+        localStorage.setItem(`cyntria_home_v2_${lang}_${safeMode}`, JSON.stringify({ ts: Date.now(), feed }));
+      } catch {}
     }
     return feed;
   },
 
-  async getCategoryTab(tab, page = 1, { lang = "en", safeMode = true } = {}) {
+  async getCategoryTab(tab, page = 1, { lang = "en", safeMode = true, country = "" } = {}) {
+    const key = `cat_${tab}_${country}_${page}_${lang}_${safeMode}`;
+    const mem = getMem(key);
+    if (mem) return mem;
+
+    let res = [];
     if (tab === "Upcoming") {
-      const r = await mbFetch("upcoming", { page, lang }).catch(() => null);
-      return collectMediaArray(r, safeMode);
-    }
-    if (tab === "Hindi Dubbed") {
-      const r = await mbFetch("search", { q: "[Hindi]", page, lang }).catch(() => null);
-      return collectMediaArray(r, safeMode).filter((i) => i.mediaType !== "SHORT");
-    }
-    if (tab === "Bangla Dubbed") {
+      res = collectMediaArray(await mbFetch("upcoming", { page, lang }).catch(() => null), safeMode);
+    } else if (tab === "Hindi Dubbed") {
+      res = collectMediaArray(await mbFetch("search", { q: "[Hindi]", page, lang }).catch(() => null), safeMode).filter((i) => i.mediaType !== "SHORT");
+    } else if (tab === "Bangla Dubbed") {
       const [b1, b2] = await Promise.all([
         mbFetch("search", { q: "Bangla", page, lang }).catch(() => null),
         mbFetch("search", { q: "[Bengali]", page, lang }).catch(() => null)
       ]);
-      const merged = [...collectMediaArray(b1, safeMode), ...collectMediaArray(b2, safeMode)];
       const seen = new Set();
-      return merged.filter((i) => i.mediaType !== "SHORT" && !seen.has(i.id) && seen.add(i.id));
+      res = [...collectMediaArray(b1, safeMode), ...collectMediaArray(b2, safeMode)].filter((i) => i.mediaType !== "SHORT" && !seen.has(i.id) && seen.add(i.id));
+    } else if (tab === "Anime") {
+      res = collectMediaArray(await mbFetch("filter", { category: "anime", page, lang, country: country || "Japan" }).catch(() => null), safeMode);
+    } else if (tab === "Dramas") {
+      res = collectMediaArray(await mbFetch("filter", { category: "tv", genre: "Drama", page, lang, country }).catch(() => null), safeMode);
+    } else if (tab === "Series") {
+      res = collectMediaArray(await mbFetch("filter", { category: "tv", page, lang, country }).catch(() => null), safeMode);
+    } else {
+      res = collectMediaArray(await mbFetch("filter", { category: "movies", page, lang, country }).catch(() => null), safeMode);
     }
-    if (tab === "Anime") return collectMediaArray(await mbFetch("filter", { category: "anime", page, lang, country: "Japan" }).catch(() => null), safeMode);
-    if (tab === "Dramas") return collectMediaArray(await mbFetch("filter", { category: "tv", genre: "Drama", page, lang }).catch(() => null), safeMode);
-    if (tab === "Series") return collectMediaArray(await mbFetch("filter", { category: "tv", page, lang }).catch(() => null), safeMode);
-    return collectMediaArray(await mbFetch("filter", { category: "movies", page, lang }).catch(() => null), safeMode);
+    if (res.length) setMem(key, res, 180_000);
+    return res;
   },
 
   async getExploreMeta({ lang = "en", safeMode = true } = {}) {
+    const key = `meta_${lang}_${safeMode}`;
+    const mem = getMem(key);
+    if (mem) return mem;
+
     const [hot, opts] = await Promise.all([
       mbFetch("hotSearch", { lang }).catch(() => null),
       mbFetch("filterOptions", { lang }).catch(() => null)
@@ -356,14 +389,16 @@ export const CyntriaApi = {
       .filter((s) => s && (!safeMode || isSafeText(s)));
 
     const fData = opts?.data || {};
-    const genres = Array.isArray(fData.genres)
+    const genres = Array.isArray(fData.genres) && fData.genres.length
       ? fData.genres.map((g) => (typeof g === "string" ? g : firstNonBlank(g, "name", "title"))).filter(Boolean)
-      : ["Action", "Drama", "Anime", "Sci-Fi", "Thriller", "Comedy", "Romance", "Horror", "Fantasy"];
-    const years = Array.isArray(fData.years)
+      : ["Action", "Adventure", "Animation", "Comedy", "Crime", "Documentary", "Drama", "Fantasy", "Horror", "Mystery", "Romance", "Sci-Fi", "Thriller"];
+    const years = Array.isArray(fData.years) && fData.years.length
       ? fData.years.map((y) => String(typeof y === "object" ? firstNonBlank(y, "year", "name") : y)).filter(Boolean)
-      : ["2026", "2025", "2024", "2023", "2022", "2021", "2020"];
+      : ["2026", "2025", "2024", "2023", "2022", "2021", "2020", "2019", "2018"];
 
-    return { hotSearches, genres, years };
+    const out = { hotSearches, genres, years };
+    setMem(key, out, 600_000);
+    return out;
   },
 
   async suggest(q, { lang = "en", safeMode = true } = {}) {
@@ -375,32 +410,28 @@ export const CyntriaApi = {
       .slice(0, 8);
   },
 
-  async search(q, { page = 1, lang = "en", safeMode = true, source = "all" } = {}) {
-    const [r1, s2Json] = await Promise.all([
-      source === "movielinkbd" ? null : mbFetch("search", { q, page, lang }).catch(() => null),
-      source === "moviebox" ? null : callServer2(`/search?q=${encodeURIComponent(q)}`)
-    ]);
-    const list1 = collectMediaArray(r1, safeMode);
-    const list2 = parseServer2Items(s2Json, safeMode);
-    const merged = source === "movielinkbd" ? list2 : source === "moviebox" ? list1 : [...list1, ...list2];
-    const seen = new Set();
-    return merged.filter((i) => {
-      const k = `${i.source}:${i.id}`;
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
+  async search(q, { page = 1, lang = "en", safeMode = true } = {}) {
+    const key = `search_${q}_${page}_${lang}_${safeMode}`;
+    const mem = getMem(key);
+    if (mem) return mem;
+    const r = await mbFetch("search", { q, page, lang }).catch(() => null);
+    const list = collectMediaArray(r, safeMode);
+    if (list.length) setMem(key, list, 120_000);
+    return list;
   },
 
-  async browseCatalog({ category = "movies", genre = "All", year = "All", platform = null, page = 1, lang = "en", safeMode = true, source = "all" } = {}) {
-    if (platform) {
-      return collectMediaArray(await mbFetch("platform", { platform, page, lang }).catch(() => null), safeMode);
-    }
-    if (source === "movielinkbd") {
-      const s2 = await callServer2(`/list?page=${page}`);
-      return parseServer2Items(s2, safeMode);
-    }
-    return collectMediaArray(await mbFetch("filter", { category, genre, year, page, lang }).catch(() => null), safeMode);
+  async browseCatalog({ category = "movies", genre = "All", year = "All", country = "All", platform = null, page = 1, lang = "en", safeMode = true } = {}) {
+    const key = `browse_${category}_${genre}_${year}_${country}_${platform}_${page}_${lang}_${safeMode}`;
+    const mem = getMem(key);
+    if (mem) return mem;
+
+    const raw = platform
+      ? await mbFetch("platform", { platform, page, lang }).catch(() => null)
+      : await mbFetch("filter", { category, genre, year, country, page, lang }).catch(() => null);
+
+    const list = collectMediaArray(raw, safeMode);
+    if (list.length) setMem(key, list, 180_000);
+    return list;
   },
 
   async getReels(page = 1, { lang = "en", safeMode = true } = {}) {
@@ -434,52 +465,9 @@ export const CyntriaApi = {
   },
 
   async getDetail(item, { lang = "en", safeMode = true } = {}) {
-    if (item.source === "movielinkbd") {
-      const path = item.detailPath || item.id;
-      const j = await callServer2(`/detail?path=${encodeURIComponent(path)}`);
-      if (!j || j.error) return { item, synopsis: "", seasons: [], cast: [], dubVersions: [], streams: [], related: [] };
-      const ref = firstNonBlank(j, "referer").replace(/\/+$/, "");
-      const headers = ref ? { Referer: `${ref}/` } : {};
-      const mapStreams = (arr = []) =>
-        arr
-          .filter((o) => firstNonBlank(o, "url").startsWith("http"))
-          .map((o, i) => {
-            const url = firstNonBlank(o, "url");
-            const hls = firstNonBlank(o, "type").toLowerCase() === "hls" || url.includes(".m3u8") || url.includes("/m/");
-            const q = firstNonBlank(o, "quality") || (hls ? "Auto" : "HD");
-            return { id: `s2_${i}`, label: `${q} • Server 2`, quality: q, url, format: hls ? "HLS" : "MP4", headers };
-          });
-
-      const streams = mapStreams(j.streams || []);
-      const epMap = {};
-      const epStreams = {};
-      for (const e of j.episodes || []) {
-        const se = Math.max(1, Number(e.season || 1));
-        const ep = Number(e.episode || 0);
-        if (ep <= 0) continue;
-        const key = `${se}_${ep}`;
-        if (!epMap[se]) epMap[se] = [];
-        epMap[se].push({ season: se, episode: ep, title: firstNonBlank(e, "title") || `Episode ${ep}`, path: firstNonBlank(e, "path") });
-        const es = mapStreams(e.streams || []);
-        if (es.length) epStreams[key] = es;
-      }
-      const seasons = Object.keys(epMap)
-        .map(Number)
-        .sort((a, b) => a - b)
-        .map((se) => ({ seasonNumber: se, title: `Season ${se}`, episodes: epMap[se].sort((a, b) => a.episode - b.episode) }));
-
-      return {
-        item: { ...item, posterUrl: item.posterUrl || firstNonBlank(j, "poster") },
-        synopsis: firstNonBlank(j, "synopsis") || item.description,
-        durationText: "",
-        seasons,
-        cast: [],
-        dubVersions: [],
-        streams,
-        epStreams,
-        related: []
-      };
-    }
+    const key = `detail_${item.id}_${lang}_${safeMode}`;
+    const mem = getMem(key);
+    if (mem) return mem;
 
     const res = await mbFetch("detail", { subjectId: item.id, detailPath: item.detailPath || "movie", lang }).catch(() => null);
     const dData = res?.detail?.data || {};
@@ -492,8 +480,9 @@ export const CyntriaApi = {
     const rawSeasons = dData?.resource?.seasons || sub?.seasons || [];
     let seasons = [];
     if (Array.isArray(rawSeasons) && rawSeasons.length) {
-      seasons = rawSeasons.map((s, idx) => {
-        const seNum = Number(s.se || s.season || idx + 1);
+      const validSeasons = rawSeasons.filter((s) => Number(s.se || s.season || 0) > 0 || Number(s.maxEp || s.episodeCount || 0) > 0 || (Array.isArray(s.episodes) && s.episodes.length > 0));
+      seasons = validSeasons.map((s, idx) => {
+        const seNum = Math.max(1, Number(s.se || s.season || idx + 1));
         const maxEp = Number(s.maxEp || s.episodeCount || (Array.isArray(s.episodes) ? s.episodes.length : 1));
         const eps = Array.isArray(s.episodes) && s.episodes.length
           ? s.episodes.map((e, eIdx) => ({
@@ -539,39 +528,17 @@ export const CyntriaApi = {
       : [];
 
     const related = collectMediaArray(res?.related, safeMode);
-    return { item, synopsis, durationText, seasons, cast, dubVersions, streams: [], related };
+    const mergedItem = {
+      ...item,
+      posterUrl: item.posterUrl || extractImageUrl(sub, "poster", "cover"),
+      backdropUrl: item.backdropUrl || extractImageUrl(sub, "backdrop", "cover", "poster")
+    };
+    const out = { item: mergedItem, synopsis, durationText, seasons, cast, dubVersions, related };
+    setMem(key, out, 300_000);
+    return out;
   },
 
-  async getStreams(detail, season = 0, episode = 0, { lang = "en" } = {}) {
-    const item = detail.item;
-    if (item.source === "movielinkbd") {
-      const key = `${Math.max(1, season)}_${episode}`;
-      if (episode > 0 && detail.epStreams?.[key]?.length) {
-        return { streams: detail.epStreams[key], captions: [] };
-      }
-      if (episode > 0) {
-        const seObj = detail.seasons?.find((s) => s.seasonNumber === season);
-        const epObj = seObj?.episodes?.find((e) => e.episode === episode);
-        if (epObj?.path) {
-          const epRes = await callServer2(`/detail?path=${encodeURIComponent(epObj.path)}`);
-          if (epRes?.streams?.length) {
-            const ref = firstNonBlank(epRes, "referer").replace(/\/+$/, "");
-            const headers = ref ? { Referer: `${ref}/` } : {};
-            const mapped = epRes.streams.filter((o) => firstNonBlank(o, "url").startsWith("http")).map((o, i) => ({
-              id: `s2ep_${i}`,
-              label: `${firstNonBlank(o, "quality") || "HD"} • Server 2`,
-              quality: firstNonBlank(o, "quality") || "HD",
-              url: firstNonBlank(o, "url"),
-              format: firstNonBlank(o, "url").includes(".m3u8") ? "HLS" : "MP4",
-              headers
-            }));
-            if (mapped.length) return { streams: mapped, captions: [] };
-          }
-        }
-      }
-      return { streams: detail.streams || [], captions: [] };
-    }
-
+  async getStreams(item, season = 0, episode = 0, { lang = "en" } = {}) {
     const res = await mbFetch("streams", {
       subjectId: item.id,
       detailPath: item.detailPath || "movie",
@@ -607,7 +574,7 @@ export const CyntriaApi = {
       return { streams, captions: caps };
     };
 
-    const p = parseStreamList(res?.play, "Play");
+    const p = parseStreamList(res?.play, "Stream");
     const dl = parseStreamList(res?.download, "Fast CDN");
     const seenS = new Set();
     const seenC = new Set();

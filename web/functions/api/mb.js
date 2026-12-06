@@ -8,7 +8,10 @@ const SPORTS_HOST = "https://h5-sport-api.aoneroom.com";
 const CHROME_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-function corsJson(data, status = 200) {
+let preferredHostIdx = 0;
+let cachedBearer = { token: "", expiresAt: 0 };
+
+function corsJson(data, status = 200, cacheSec = 0) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
@@ -16,12 +19,12 @@ function corsJson(data, status = 200) {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
-      "Cache-Control": "no-store"
+      "Cache-Control": cacheSec > 0 ? `public, max-age=${cacheSec}, stale-while-revalidate=${cacheSec * 2}` : "no-store"
     }
   });
 }
 
-// Pure JS MD5 (RFC 1321) for universal Edge compatibility (Cloudflare / Deno / Browser / Node)
+// Pure JS MD5 (RFC 1321) for Edge compatibility
 function md5Bytes(inputBytes) {
   const K = new Uint32Array([
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
@@ -79,7 +82,7 @@ function md5Hex(str) {
 
 function hmacMd5Base64(keyBytes, message) {
   const block = 64;
-  let k = keyBytes.length > block ? md5Bytes(keyBytes) : keyBytes;
+  const k = keyBytes.length > block ? md5Bytes(keyBytes) : keyBytes;
   const ipad = new Uint8Array(block).fill(0x36);
   const opad = new Uint8Array(block).fill(0x5c);
   for (let i = 0; i < k.length; i++) {
@@ -103,10 +106,28 @@ function clientToken(tsSec = Math.floor(Date.now() / 1000)) {
   return `${tsSec},${md5Hex(rev)}`;
 }
 
+function fetchWithTimeout(url, opts = {}, ms = 4500) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
+function orderedHosts() {
+  const out = [];
+  for (let i = 0; i < PRIMARY_HOSTS.length; i++) {
+    const idx = (preferredHostIdx + i) % PRIMARY_HOSTS.length;
+    out.push([idx, PRIMARY_HOSTS[idx]]);
+  }
+  return out;
+}
+
 async function bootstrapBearer(lang) {
-  for (const host of PRIMARY_HOSTS) {
+  if (cachedBearer.token && Date.now() < cachedBearer.expiresAt) {
+    return cachedBearer.token;
+  }
+  for (const [idx, host] of orderedHosts()) {
     try {
-      const r = await fetch(`${host}/wefeed-h5api-bff/subject/everyone-search`, {
+      const r = await fetchWithTimeout(`${host}/wefeed-h5api-bff/subject/everyone-search`, {
         headers: {
           "User-Agent": CHROME_UA,
           Accept: "application/json",
@@ -119,25 +140,33 @@ async function bootstrapBearer(lang) {
           "X-Forwarded-For": "103.106.238.10",
           "X-Real-IP": "103.106.238.10"
         }
-      });
+      }, 3500);
       const xUser = r.headers.get("x-user");
       if (xUser) {
         const j = JSON.parse(xUser);
-        if (j?.token) return j.token;
+        if (j?.token) {
+          preferredHostIdx = idx;
+          cachedBearer = { token: j.token, expiresAt: Date.now() + 300000 };
+          return j.token;
+        }
       }
       const cookie = r.headers.get("set-cookie") || "";
       const m = cookie.match(/token=([^;]+)/);
-      if (m && m[1]) return m[1];
+      if (m && m[1]) {
+        preferredHostIdx = idx;
+        cachedBearer = { token: m[1], expiresAt: Date.now() + 300000 };
+        return m[1];
+      }
     } catch {}
   }
   return "";
 }
 
-async function callMovieBox({ path, query = {}, method = "GET", body = null, lang = "en", referer = "https://movie-box.co/", sports = false, requireBearer = false }) {
+async function callMovieBox({ path, query = {}, method = "GET", body = null, lang = "en", referer = "https://movie-box.co/", sports = false, requireBearer = false, timeoutMs = 4500 }) {
   let bearer = requireBearer && !sports ? await bootstrapBearer(lang) : "";
-  const hosts = sports ? [SPORTS_HOST] : PRIMARY_HOSTS;
+  const hosts = sports ? [[0, SPORTS_HOST]] : orderedHosts();
 
-  for (const host of hosts) {
+  for (const [idx, host] of hosts) {
     try {
       const url = new URL(host + path);
       for (const [k, v] of Object.entries(query)) {
@@ -162,14 +191,21 @@ async function callMovieBox({ path, query = {}, method = "GET", body = null, lan
       else headers["X-Client-Token"] = clientToken();
       if (method === "POST") headers["Content-Type"] = "application/json; charset=utf-8";
 
-      const res = await fetch(url.toString(), {
+      const res = await fetchWithTimeout(url.toString(), {
         method,
         headers,
         body: method === "POST" ? JSON.stringify(body || {}) : undefined
-      });
-      if (!res.ok) continue;
+      }, timeoutMs);
+      if (!res.ok) {
+        if (res.status === 401 && requireBearer) {
+          cachedBearer = { token: "", expiresAt: 0 };
+          bearer = await bootstrapBearer(lang);
+        }
+        continue;
+      }
       const json = await res.json();
       if (json && (json.code === 0 || json.data !== undefined)) {
+        if (!sports) preferredHostIdx = idx;
         return json;
       }
     } catch {}
@@ -189,7 +225,7 @@ async function callNativeMobileSubject(subjectId) {
     const bootstrapToken =
       "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1aWQiOjM0NjAxNDA0MzgyNjk3MTY4NjQsImV4cCI6MTgwMTk3ODU1NywiaWF0IjoxNzk0MjAyMjU3fQ.tSv09S1MYBgQe4NnlsRzk7OrYoHG5KZqL9nAIrvxag0";
 
-    const res = await fetch(`https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(subjectId)}`, {
+    const res = await fetchWithTimeout(`https://api3.aoneroom.com/wefeed-mobile-bff/subject-api/get?subjectId=${encodeURIComponent(subjectId)}`, {
       headers: {
         "user-agent": "com.community.mbox.in/50020130 (Linux; U; Android 14; en_IN; Pixel 8; Build/UD1A.230803.041; Cronet/145.0.7582.0)",
         accept: "application/json",
@@ -200,7 +236,7 @@ async function callNativeMobileSubject(subjectId) {
         "x-client-status": "0",
         authorization: `Bearer ${bootstrapToken}`
       }
-    });
+    }, 3500);
     if (!res.ok) return null;
     const json = await res.json();
     return json?.data || null;
@@ -219,46 +255,46 @@ export async function onRequest(context) {
 
   if (action === "ping") {
     const start = Date.now();
-    const res = await callMovieBox({ path: "/wefeed-h5api-bff/subject/everyone-search", lang });
+    const res = await callMovieBox({ path: "/wefeed-h5api-bff/subject/everyone-search", lang, timeoutMs: 3500 });
     return corsJson({ online: Boolean(res), latencyMs: Date.now() - start });
   }
 
   if (action === "home") {
     const [home, sports, upcoming, trending, ranking] = await Promise.all([
-      callMovieBox({ path: "/wefeed-h5api-bff/home", query: { host: "movie-box.co" }, lang }),
-      callMovieBox({ path: "/wefeed-h5api-bff/live/match-list-v5", sports: true }),
-      callMovieBox({ path: "/wefeed-h5api-bff/upcoming-subject-list", query: { page: "1", perPage: "24" }, lang }),
-      callMovieBox({ path: "/wefeed-h5api-bff/subject/trending", query: { page: "1", perPage: "28" }, lang }),
-      callMovieBox({ path: "/wefeed-h5api-bff/ranking-list/content", query: { id: "872031290915189720", page: "1", perPage: "20" }, lang })
+      callMovieBox({ path: "/wefeed-h5api-bff/home", query: { host: "movie-box.co" }, lang, timeoutMs: 5000 }),
+      callMovieBox({ path: "/wefeed-h5api-bff/live/match-list-v5", sports: true, timeoutMs: 2800 }),
+      callMovieBox({ path: "/wefeed-h5api-bff/upcoming-subject-list", query: { page: "1", perPage: "24" }, lang, timeoutMs: 3000 }),
+      callMovieBox({ path: "/wefeed-h5api-bff/subject/trending", query: { page: "1", perPage: "28" }, lang, timeoutMs: 3500 }),
+      callMovieBox({ path: "/wefeed-h5api-bff/ranking-list/content", query: { id: "872031290915189720", page: "1", perPage: "20" }, lang, timeoutMs: 3000 })
     ]);
-    return corsJson({ home, sports, upcoming, trending, ranking });
+    return corsJson({ home, sports, upcoming, trending, ranking }, 200, 120);
   }
 
   if (action === "upcoming") {
     const page = reqUrl.searchParams.get("page") || "1";
-    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/upcoming-subject-list", query: { page, perPage: "24" }, lang }) || {});
+    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/upcoming-subject-list", query: { page, perPage: "24" }, lang }) || {}, 200, 120);
   }
 
   if (action === "reels") {
     const page = reqUrl.searchParams.get("page") || "1";
     const [t, u] = await Promise.all([
-      callMovieBox({ path: "/wefeed-h5api-bff/subject/trending", query: { page, perPage: "24" }, lang }),
-      callMovieBox({ path: "/wefeed-h5api-bff/upcoming-subject-list", query: { page, perPage: "20" }, lang })
+      callMovieBox({ path: "/wefeed-h5api-bff/subject/trending", query: { page, perPage: "24" }, lang, timeoutMs: 4000 }),
+      callMovieBox({ path: "/wefeed-h5api-bff/upcoming-subject-list", query: { page, perPage: "20" }, lang, timeoutMs: 3500 })
     ]);
-    return corsJson({ trending: t, upcoming: u });
+    return corsJson({ trending: t, upcoming: u }, 200, 120);
   }
 
   if (action === "hotSearch") {
-    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/subject/everyone-search", lang }) || {});
+    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/subject/everyone-search", lang }) || {}, 200, 300);
   }
 
   if (action === "filterOptions") {
-    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/filter", lang }) || {});
+    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/filter", lang }) || {}, 200, 600);
   }
 
   if (action === "suggest") {
     const q = reqUrl.searchParams.get("q") || "";
-    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/subject/search-suggest", method: "POST", body: { keyword: q, perPage: 10 }, lang }) || {});
+    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/subject/search-suggest", method: "POST", body: { keyword: q, perPage: 10 }, lang, timeoutMs: 3000 }) || {});
   }
 
   if (action === "search") {
@@ -271,7 +307,9 @@ export async function onRequest(context) {
         body: { keyword: q, page, perPage: 24, subjectType: 0 },
         lang,
         requireBearer: true
-      }) || {}
+      }) || {},
+      200,
+      60
     );
   }
 
@@ -288,14 +326,15 @@ export async function onRequest(context) {
     const body = { channelId, page, perPage: 24, sort: "ForYou" };
     if (genre && genre.toLowerCase() !== "all") body.genre = genre;
     if (year && year.toLowerCase() !== "all") body.year = year;
-    if (country) body.country = country;
-    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/subject/filter", method: "POST", body, lang }) || {});
+    if (country && country.toLowerCase() !== "all") body.country = country;
+    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/subject/filter", method: "POST", body, lang }) || {}, 200, 120);
   }
 
   if (action === "platform") {
     const platform = reqUrl.searchParams.get("platform") || "Netflix";
     const page = reqUrl.searchParams.get("page") || "1";
-    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/platform/play-list", query: { page, perPage: "12", platform }, lang }) || {});
+    // Upstream MovieBox strict max: perPage=6 (higher returns HTTP 400)
+    return corsJson(await callMovieBox({ path: "/wefeed-h5api-bff/platform/play-list", query: { page, perPage: "6", platform }, lang }) || {}, 200, 180);
   }
 
   if (action === "detail") {
@@ -303,11 +342,11 @@ export async function onRequest(context) {
     const detailPath = (reqUrl.searchParams.get("detailPath") || "movie").replace(/^\/+|\/+$/g, "") || "movie";
     const referer = subjectId ? `https://movie-box.co/movies/${detailPath}?id=${subjectId}` : "https://movie-box.co/";
     const [detail, related, native] = await Promise.all([
-      callMovieBox({ path: "/wefeed-h5api-bff/detail", query: { detailPath, subjectId }, lang, referer }),
-      subjectId ? callMovieBox({ path: "/wefeed-h5api-bff/subject/detail-rec", query: { subjectId, page: "1", perPage: "18" }, lang }) : null,
+      callMovieBox({ path: "/wefeed-h5api-bff/detail", query: { detailPath, subjectId }, lang, referer, timeoutMs: 4500 }),
+      subjectId ? callMovieBox({ path: "/wefeed-h5api-bff/subject/detail-rec", query: { subjectId, page: "1", perPage: "18" }, lang, timeoutMs: 3200 }) : null,
       /^\d+$/.test(subjectId) ? callNativeMobileSubject(subjectId) : null
     ]);
-    return corsJson({ detail, related, native });
+    return corsJson({ detail, related, native }, 200, 180);
   }
 
   if (action === "streams") {
@@ -318,8 +357,8 @@ export async function onRequest(context) {
     const referer = subjectId ? `https://movie-box.co/movies/${detailPath}?id=${subjectId}` : "https://movie-box.co/";
     const query = { subjectId, se, ep, detailPath, streamSignType: "1" };
     const [play, download] = await Promise.all([
-      callMovieBox({ path: "/wefeed-h5api-bff/subject/play", query, lang, referer }),
-      callMovieBox({ path: "/wefeed-h5api-bff/subject/download", query, lang, referer })
+      callMovieBox({ path: "/wefeed-h5api-bff/subject/play", query, lang, referer, timeoutMs: 4500 }),
+      callMovieBox({ path: "/wefeed-h5api-bff/subject/download", query, lang, referer, timeoutMs: 4500 })
     ]);
     return corsJson({ play, download });
   }
@@ -330,19 +369,7 @@ export async function onRequest(context) {
       callMovieBox({ path: "/wefeed-h5api-bff/staff/staff-related", query: { staffId }, lang }),
       callMovieBox({ path: "/wefeed-h5api-bff/staff/subject-list", query: { perPage: "24", page: "1", staffId }, lang })
     ]);
-    return corsJson({ info, works });
-  }
-
-  if (action === "s2") {
-    const base = (reqUrl.searchParams.get("base") || "https://cinedor-server2.khanbhai19u.workers.dev").replace(/\/+$/, "");
-    const p = reqUrl.searchParams.get("path") || "/home";
-    try {
-      const r = await fetch(`${base}${p}`, { headers: { Accept: "application/json", "User-Agent": CHROME_UA } });
-      const text = await r.text();
-      return new Response(text, { status: r.status, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
-    } catch (e) {
-      return corsJson({ error: e?.message || "Server 2 unreachable" }, 502);
-    }
+    return corsJson({ info, works }, 200, 300);
   }
 
   return corsJson({ error: "Unknown action" }, 400);
