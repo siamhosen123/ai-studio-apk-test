@@ -12,14 +12,19 @@ The proxy automatically forwards `Range` headers (for instant video seeking), in
 
 ---
 
-## Option 1: Host Free on Cloudflare Pages (Recommended)
+## Option 1: Host Free on Cloudflare Workers or Pages (Recommended)
 1. Push this repo to GitHub.
-2. Go to **Cloudflare Dashboard -> Workers & Pages -> Create -> Pages -> Connect to Git**.
-3. Select your repository and configure:
-   - **Build command**: *(leave empty)*
-   - **Build output directory**: `web`
-4. Click **Save and Deploy**.
-5. Done! Both your website (`https://your-app.pages.dev`) and `/api/mb` + `/api/proxy` Edge Functions work automatically with zero configuration.
+2. In **Cloudflare Dashboard -> Workers & Pages -> Create**:
+   - **If creating a Worker** (the default screen with `npx wrangler deploy`):
+     - **Project name**: `cyntria-web` (lowercase letters, numbers, dashes only — no spaces)
+     - **Build command**: *(leave empty)*
+     - **Deploy command**: `npx wrangler deploy`
+     - **Root directory**: `/` (uses root `wrangler.toml`) or `/web` (uses `web/wrangler.toml`)
+   - **If creating Pages** (*"Looking to deploy Pages?"*):
+     - **Build command**: *(leave empty)*
+     - **Build output directory**: `web`
+3. Click **Save and Deploy**.
+4. Done! Both your website and `/api/mb` + `/api/proxy` work automatically with zero configuration.
 
 ## Option 2: Host Free on Vercel
 1. Go to **Vercel -> Add New Project -> Import Git Repo**.
