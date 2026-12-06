@@ -24,7 +24,6 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: Cyntria/Sources
-    resources:
       - path: Cyntria/Resources/Assets.xcassets
       - path: Cyntria/Resources/tv_channels.m3u
       - path: Cyntria/Resources/tv_more.m3u
